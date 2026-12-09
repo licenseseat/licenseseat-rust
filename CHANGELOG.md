@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `deactivate()` succeeds when the server answers that this device's
+  activation is already gone. The server sends `404` with code `not_found` and
+  the message "Activation not found."; the SDK only recognised
+  `activation_not_found`, which the server never sends, so `deactivate()`
+  returned an error and kept the stale local activation. Any other
+  `not_found` is still an error.
+- `error::codes` now holds the codes the server sends: `LICENSE_EXPIRED` is
+  `"expired"`, `LICENSE_SUSPENDED` is `"suspended"`, `LICENSE_REVOKED` is
+  `"revoked"` (they were `license_…`, which never matched). New:
+  `LICENSE_NOT_ACTIVE` (`"not_active"`) and `RATE_LIMIT_EXCEEDED`.
+  `DEVICE_MISMATCH`, `ALREADY_DEACTIVATED` and `INVALID_API_KEY` are
+  deprecated: the server never sends them.
+
 ## [0.6.5] - 2026-11-07
 
 ### Fixed

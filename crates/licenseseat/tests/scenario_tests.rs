@@ -270,6 +270,61 @@ async fn test_scenario_deactivate_already_deactivated() {
     assert!(sdk.current_license().is_none());
 }
 
+/// What the server sends when this device's activation was already removed
+/// (for example from the dashboard): the generic `not_found` with the
+/// engine's message. It never sends `activation_not_found`.
+#[tokio::test]
+async fn test_scenario_deactivate_activation_already_gone_on_server() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"/products/.*/licenses/activate"))
+        .respond_with(activation_responder())
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"/products/.*/licenses/deactivate"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": { "code": "not_found", "message": "Activation not found." }
+        })))
+        .mount(&server)
+        .await;
+
+    let sdk = LicenseSeat::new(test_config(&server.uri()));
+    sdk.activate("GONE-ACTIVATION-KEY").await.unwrap();
+
+    assert!(sdk.deactivate().await.is_ok());
+    assert!(sdk.current_license().is_none());
+}
+
+/// Any other `not_found` (a host route, another resource) must not clear the
+/// local activation.
+#[tokio::test]
+async fn test_scenario_deactivate_generic_not_found_keeps_activation() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"/products/.*/licenses/activate"))
+        .respond_with(activation_responder())
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"/products/.*/licenses/deactivate"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": { "code": "not_found", "message": "Resource not found." }
+        })))
+        .mount(&server)
+        .await;
+
+    let sdk = LicenseSeat::new(test_config(&server.uri()));
+    sdk.activate("GENERIC-NOT-FOUND-KEY").await.unwrap();
+
+    assert!(sdk.deactivate().await.is_err());
+    assert!(sdk.current_license().is_some());
+}
+
 // ============================================================================
 // User Journey: License Validation Failures
 // ============================================================================
