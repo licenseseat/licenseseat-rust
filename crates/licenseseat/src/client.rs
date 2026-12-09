@@ -976,9 +976,22 @@ impl LicenseSeat {
             })(),
             Err(error) => {
                 // Treat certain errors as success (already deactivated, not found, etc.)
-                let idempotent = if let Error::Api { status, code, .. } = &error {
+                let idempotent = if let Error::Api {
+                    status,
+                    code,
+                    message,
+                    ..
+                } = &error
+                {
                     let normalized_code = code.as_deref().map(str::to_ascii_lowercase);
                     match *status {
+                        // The server answers an activation that is already
+                        // gone with the generic `not_found` and the message
+                        // "Activation not found.". Only that pair counts: any
+                        // other `not_found` must not clear local state.
+                        404 if normalized_code.as_deref() == Some("not_found") => {
+                            message == "Activation not found."
+                        }
                         404 => normalized_code.as_deref().is_some_and(|code| {
                             matches!(
                                 code,

@@ -228,31 +228,41 @@ mod tests {
 
 /// Common API error codes returned by LicenseSeat.
 ///
-/// These constants can be used to match against `Error::code()` for
-/// programmatic error handling.
+/// These constants can be used to match against `Error::code()` (and the
+/// `code` of a validation result) for programmatic error handling.
 #[allow(dead_code)]
 pub mod codes {
     /// License key doesn't exist.
     pub const LICENSE_NOT_FOUND: &str = "license_not_found";
     /// License has expired.
-    pub const LICENSE_EXPIRED: &str = "license_expired";
+    pub const LICENSE_EXPIRED: &str = "expired";
     /// License has been suspended.
-    pub const LICENSE_SUSPENDED: &str = "license_suspended";
+    pub const LICENSE_SUSPENDED: &str = "suspended";
     /// License has been revoked.
-    pub const LICENSE_REVOKED: &str = "license_revoked";
+    pub const LICENSE_REVOKED: &str = "revoked";
+    /// License is not active (for example pending or canceled).
+    pub const LICENSE_NOT_ACTIVE: &str = "not_active";
     /// No available seats for activation.
     pub const SEAT_LIMIT_EXCEEDED: &str = "seat_limit_exceeded";
     /// Device ID doesn't match the activation.
+    #[deprecated(note = "the LicenseSeat API never sends this code")]
     pub const DEVICE_MISMATCH: &str = "device_mismatch";
-    /// Device fingerprint is not activated for this license.
+    /// Device fingerprint is not activated for this license, as the
+    /// machine-file endpoint sends it. Validation, heartbeat and offline-token
+    /// requests send it in lower case (`device_not_activated`): compare
+    /// case-insensitively.
     pub const DEVICE_NOT_ACTIVATED: &str = "DEVICE_NOT_ACTIVATED";
+    /// Too many requests (HTTP 429).
+    pub const RATE_LIMIT_EXCEEDED: &str = "rate_limit_exceeded";
     /// License is not valid for this product.
     pub const PRODUCT_MISMATCH: &str = "product_mismatch";
     /// Release was not found.
     pub const RELEASE_NOT_FOUND: &str = "release_not_found";
     /// Activation was already deactivated.
+    #[deprecated(note = "the LicenseSeat API never sends this code; a deactivation of an activation that is already gone succeeds")]
     pub const ALREADY_DEACTIVATED: &str = "already_deactivated";
     /// Invalid API key.
+    #[deprecated(note = "the LicenseSeat API never sends this code; an invalid key is HTTP 401 (`Error::status()`)")]
     pub const INVALID_API_KEY: &str = "invalid_api_key";
     /// Machine-file decryption failed.
     pub const DECRYPTION_FAILED: &str = "DECRYPTION_FAILED";
