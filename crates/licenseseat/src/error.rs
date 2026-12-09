@@ -259,10 +259,14 @@ pub mod codes {
     /// Release was not found.
     pub const RELEASE_NOT_FOUND: &str = "release_not_found";
     /// Activation was already deactivated.
-    #[deprecated(note = "the LicenseSeat API never sends this code; a deactivation of an activation that is already gone succeeds")]
+    #[deprecated(
+        note = "the LicenseSeat API never sends this code; a deactivation of an activation that is already gone succeeds"
+    )]
     pub const ALREADY_DEACTIVATED: &str = "already_deactivated";
     /// Invalid API key.
-    #[deprecated(note = "the LicenseSeat API never sends this code; an invalid key is HTTP 401 (`Error::status()`)")]
+    #[deprecated(
+        note = "the LicenseSeat API never sends this code; an invalid key is HTTP 401 (`Error::status()`)"
+    )]
     pub const INVALID_API_KEY: &str = "invalid_api_key";
     /// Machine-file decryption failed.
     pub const DECRYPTION_FAILED: &str = "DECRYPTION_FAILED";
