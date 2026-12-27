@@ -665,7 +665,7 @@ async fn test_api_error_parsing() {
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-    let err_str = format!("{:?}", err);
+    let err_str = format!("{err:?}");
     // Verify error contains expected information
     assert!(err_str.contains("404") || err_str.contains("license_not_found"));
 }
@@ -689,7 +689,7 @@ async fn test_api_error_without_code() {
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-    let err_str = format!("{:?}", err);
+    let err_str = format!("{err:?}");
     // Verify error is captured
     assert!(err_str.contains("500") || err_str.contains("error") || err_str.contains("Internal"));
 }

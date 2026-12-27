@@ -21,11 +21,13 @@ tauri-plugin = { version = "2", features = ["build"] }
 
 [dependencies]
 # Core SDK (re-exported) - use path for workspace, version for publishing
-licenseseat = { path = "../licenseseat", version = "0.6.5", features = ["offline"] }
+licenseseat = { path = "../licenseseat", version = "0.7.0", features = ["offline"] }
 
 # Tauri
 tauri = { version = "2", default-features = false }
-tauri-plugin = "2"
+# Tauri 2 permits earlier 0.18 releases. Keep the existing dependency
+# above the RUSTSEC-2026-0594 floor in consuming applications too.
+cookie = { version = "0.18.3", default-features = false }
 
 # Serialization
 serde.workspace = true

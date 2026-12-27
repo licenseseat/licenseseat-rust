@@ -20,7 +20,7 @@ use serde::Deserialize;
 /// }
 /// ```
 #[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct PluginConfig {
     /// Your publishable LicenseSeat API key (`pk_*`, required).
     ///
@@ -147,6 +147,10 @@ pub struct PluginConfig {
     #[serde(default)]
     pub emit_frontend_events: Option<bool>,
 
+    /// Explicit version for license decisions, independent of telemetry.
+    #[serde(default)]
+    pub software_version: Option<String>,
+
     /// App version (for telemetry).
     #[serde(default)]
     pub app_version: Option<String>,
@@ -154,6 +158,23 @@ pub struct PluginConfig {
     /// App build (for telemetry).
     #[serde(default)]
     pub app_build: Option<String>,
+}
+
+// Tauri deserializes a missing plugins.licenseseat section as JSON null
+// *before* setup can select the native init_with_config override. Permit
+// that one case without changing the public TauriPlugin<R, PluginConfig>
+// type or relaxing the required fields of an actual JSON object. With no
+// override, setup rejects the empty key/slug before creating a client.
+impl<'de> Deserialize<'de> for PluginConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Section(#[serde(with = "PluginConfig")] PluginConfig);
+
+        Ok(Option::<Section>::deserialize(deserializer)?
+            .map(|section| section.0)
+            .unwrap_or_default())
+    }
 }
 
 impl std::fmt::Debug for PluginConfig {
@@ -202,6 +223,7 @@ impl std::fmt::Debug for PluginConfig {
             .field("telemetry_enabled", &self.telemetry_enabled)
             .field("debug", &self.debug)
             .field("emit_frontend_events", &self.emit_frontend_events)
+            .field("software_version", &self.software_version)
             .field("app_version", &self.app_version)
             .field("app_build", &self.app_build)
             .finish()

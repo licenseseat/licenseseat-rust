@@ -13,8 +13,9 @@ The official LicenseSeat SDK for Rust applications and Tauri 2 desktop apps. The
 | [`tauri-plugin-licenseseat`](crates/tauri-plugin-licenseseat) | Tauri 2 plugin, capability definitions, and Rust command bridge |
 | [`@licenseseat/tauri-plugin`](crates/tauri-plugin-licenseseat) | Typed JavaScript API and serialized state subscriptions |
 
-The standalone core SDK supports Rust 1.85+. The Tauri plugin requires Rust
-1.88+ so its locked Tauri dependency graph includes patched XML/time parsers.
+The standalone `licenseseat` crate supports Rust 1.85+ and has no Tauri
+dependency. The Tauri plugin in this workspace requires Rust 1.88+.
+The plugin and its JavaScript guest have a separate release schedule.
 Client applications must embed a publishable `pk_*` key. A secret `sk_*` key
 is server authority and must never ship in an application.
 
@@ -24,7 +25,8 @@ is server authority and must never ship in an application.
 
 ```toml
 [dependencies]
-licenseseat = "0.6.0"
+licenseseat = "0.7.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust,no_run
@@ -56,7 +58,9 @@ Use `LicenseSeat::try_new` in production so invalid configuration or unavailable
 
 ### Tauri 2
 
-Install both halves:
+Check the published plugin and guest versions before installing both halves.
+The examples here describe the source in this workspace. A core crate
+release alone does not publish the Tauri packages.
 
 ```bash
 cargo add tauri-plugin-licenseseat
@@ -124,6 +128,17 @@ state = await activateAndGetState(customerLicenseKey);
 
 The plugin starts one native restore automatically. `bootstrapState()` is idempotent and does not perform an extra validation by default; pass `{ validateIfActivated: true }` only when an additional online check is intentional.
 
+## Version-gated licenses
+
+Set `config.software_version = Some("3.2.1".into())` before constructing the
+client, including on startup before restore. In Tauri use `softwareVersion`.
+This optional declaration is sent on activation, validation, heartbeats,
+machine-file and legacy offline-token requests even when `telemetry_enabled`
+is false.
+Use 1–64 visible ASCII characters. `app_version` remains telemetry-only.
+Check `valid` on successful validation responses. An HTTP 200 result with
+`valid: false` and `version_not_entitled` still denies access.
+
 ## Trust and state model
 
 The SDK separates “data exists on disk” from “this process may grant access.”
@@ -150,6 +165,11 @@ By default the SDK creates a random, durable, product-scoped installation identi
 
 Machine files are the preferred offline artifact. They are encrypted with AES-256-GCM, signed with Ed25519, and bound to the license, product, activation, and installation fingerprint. Legacy offline tokens are disabled unless `enable_legacy_offline_tokens` is enabled.
 
+Automatic refresh uses the plan's default lifetime on both endpoints.
+Direct checkout can request a different lifetime within the server limit.
+A license expiry or local `max_offline_days` cap can shorten the usable
+window. A perpetual license also needs a fresh grant once that window ends.
+
 Production offline startup requires a pinned pair:
 
 - `signing_public_key` / `signingPublicKey`
@@ -158,6 +178,12 @@ Production offline startup requires a pinned pair:
 A key fetched from the API can verify artifacts during the current online process. Its persisted copy is diagnostic cache and is deliberately not accepted as a trust anchor in a new process.
 
 The verifier enforces the signed issue/not-before/expiry window, optional license expiry, fingerprint, product, activation, algorithm, schema, entitlement expiry, maximum clock skew, and optional `max_offline_days` age cap. A monotonic last-seen watermark detects meaningful clock rollback. An online denial always outranks an older signed grant.
+
+After an online restore, the first refresh accounts for time since the cached
+grant was issued. A grant older than a day, a third of its effective lifetime,
+or the configured interval (whichever comes first) is refreshed immediately.
+A zero refresh interval disables this timer. A cache entry by itself never
+starts a network request or authorizes use.
 
 ### Fallback policy
 
@@ -186,12 +212,10 @@ different lock names, and a successful hardened write removes the legacy copy;
 rolling the storage back to an older SDK after migration is therefore not a
 supported authorization-state rollback path.
 
-```toml
-# Default: rustls + offline support
-licenseseat = "0.6.0"
+To use system TLS, replace the `licenseseat` entry under `[dependencies]` in the quick start.
 
-# System TLS + offline support
-licenseseat = { version = "0.6.0", default-features = false, features = ["native-tls", "offline"] }
+```toml
+licenseseat = { version = "0.7.0", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 ## Tauri capability boundary
@@ -229,7 +253,8 @@ cargo test -p licenseseat --no-default-features --features rustls,offline --lock
 cargo test -p licenseseat --no-default-features --features native-tls,offline --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
-cargo package --workspace --locked --allow-dirty
+cargo package -p licenseseat --locked
+cargo package --workspace --locked
 cargo audit
 
 cd crates/tauri-plugin-licenseseat

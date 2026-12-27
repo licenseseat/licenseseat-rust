@@ -311,8 +311,7 @@ async fn test_telemetry_fields_are_snake_case() {
         assert!(
             key.chars()
                 .all(|c| c.is_lowercase() || c.is_numeric() || c == '_'),
-            "Key '{}' should be snake_case",
-            key
+            "Key '{key}' should be snake_case"
         );
     }
 }
@@ -338,8 +337,7 @@ async fn test_telemetry_no_null_values() {
     for (key, value) in telemetry {
         assert!(
             !value.is_null(),
-            "Telemetry key '{}' should not have null value",
-            key
+            "Telemetry key '{key}' should not have null value"
         );
     }
 }

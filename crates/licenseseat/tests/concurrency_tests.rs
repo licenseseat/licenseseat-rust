@@ -254,7 +254,7 @@ async fn test_concurrent_event_subscriptions() {
     // All subscribers should have received events
     for counter in &counters {
         let count = counter.load(Ordering::SeqCst);
-        assert!(count >= 2, "Expected at least 2 events, got {}", count);
+        assert!(count >= 2, "Expected at least 2 events, got {count}");
     }
 }
 

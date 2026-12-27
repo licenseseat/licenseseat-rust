@@ -196,6 +196,7 @@ pub fn token_to_validation_result(token: &OfflineTokenResponse) -> Result<Valida
                 // Offline envelopes deliberately do not carry version
                 // ceilings yet (their verifiers fail closed on unknown
                 // fields; server ships them online-only for now).
+                minimum_version: None,
                 below_version: None,
                 metadata: None,
             })
@@ -900,6 +901,7 @@ fn parse_included_license(
                 expires_at,
                 // Machine files do not carry version ceilings yet — see the
                 // online-only note on the sibling constructor above.
+                minimum_version: None,
                 below_version: None,
                 metadata: None,
             })

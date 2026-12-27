@@ -6,18 +6,15 @@ Async Rust SDK for LicenseSeat. It supports online license lifecycle operations,
 
 ```toml
 [dependencies]
-licenseseat = "0.6.0"
+licenseseat = "0.7.0"
 ```
 
 Default features are `rustls` and `offline`. Rust 1.85 or newer is required.
 
 ```toml
-# Use the platform TLS backend instead.
-licenseseat = {
-  version = "0.6.0",
-  default-features = false,
-  features = ["native-tls", "offline"]
-}
+# To switch to system TLS, replace the licenseseat entry above.
+[dependencies]
+licenseseat = { version = "0.7.0", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 Remote endpoints require HTTPS and a TLS feature. A build with neither `rustls` nor `native-tls` is useful only for loopback HTTP tests. Plain HTTP and disabled certificate validation are rejected for non-loopback hosts.
@@ -79,7 +76,7 @@ sdk.deactivate().await?;
 # }
 ```
 
-Activation itself is an authoritative online grant and becomes `Active` immediately. Validation and heartbeat refresh the trusted license metadata. Deactivation is idempotent only for recognized API codes; a generic/uncoded 404 does not erase the local activation.
+Activation itself is an authoritative online grant and becomes `Active` immediately. Validation and heartbeat refresh the trusted license metadata. For a seat already removed on the server, `deactivate()` accepts HTTP 404 with `error.code` set to `activation_not_found`. Older servers use HTTP 404 with `error.code` set to `not_found` and the exact `error.message` `Activation not found.`. Other generic or uncoded 404s preserve the local activation.
 
 `restore_license` is serialized and idempotent. Concurrent setup/frontend callers share one restoration instead of superseding each other. A persisted unsigned online snapshot starts as `Pending`; it grants nothing until current online validation or signed-offline verification succeeds.
 
@@ -159,6 +156,13 @@ second, serialized checkout. Use the method later when an explicit refresh or
 retry is intentional. If the application needs to observe initial readiness,
 subscribe to the machine-file/offline-asset events before activation.
 
+Automatic refresh uses the plan's default lifetime for machine files and
+any enabled legacy fallback. A direct `checkout_machine_file` or
+`generate_offline_token` request can specify `Some(days)` up to the
+server's policy limit. Pass `None` to keep the default. The separate
+license expiry and local `max_offline_days` cap still apply. A perpetual
+license needs a fresh grant when its signed offline window ends.
+
 ### Trust anchor
 
 Both `signing_public_key` and `signing_key_id` must be supplied together. The SDK can fetch a key by `kid` while online, but a fetched/persisted key is not accepted as a trust anchor by a new process. Pin the public key pair into the release for offline startup.
@@ -237,7 +241,7 @@ The event model covers activation, validation, deactivation, heartbeat, offline 
 
 `Error` preserves structured API status/code/details and adds explicit variants for response substitution, superseded state, request/response size bounds, cache failure, crypto failure, and offline timing.
 
-API messages are bounded, control characters are normalized, and an HTML proxy page becomes a generic safe message. Reqwest URLs are removed from surfaced transport errors because license keys are API path segments. Debug logs do not print request paths or cached keys.
+API messages are bounded, control characters are normalized, and an HTML proxy page becomes a generic safe message. License lifecycle requests send the license key in the JSON body. The SDK strips request URLs from transport errors. Debug logs do not print request paths or cached keys.
 
 Retries apply to transport failures, HTTP 408, HTTP 429, and 5xx. Authentication, configuration, response parsing/binding, cache, crypto, and business errors are not retried.
 
@@ -248,6 +252,8 @@ Retries apply to transport failures, HTTP 408, HTTP 429, and 5xx. Authentication
 The SDK does not install updates or verify an artifact hash/signature in this release. A download service must verify each token cryptographically and bind its subject, product, release, and platform claims to the requested artifact.
 
 ## Verification
+
+For the standalone core, run `cargo package -p licenseseat --locked` from a clean checkout. The following workspace checks also exercise the Tauri plugin and require its toolchain and platform dependencies.
 
 ```bash
 cargo fmt --all -- --check
@@ -261,7 +267,7 @@ cargo test -p licenseseat --no-default-features --features rustls,offline --lock
 cargo test -p licenseseat --no-default-features --features native-tls,offline --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
-cargo package --workspace --locked --allow-dirty
+cargo package --workspace --locked
 cargo audit
 ```
 

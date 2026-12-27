@@ -223,6 +223,6 @@ impl std::fmt::Display for EventKind {
             Self::SdkReset => "sdk:reset",
             Self::SdkError => "sdk:error",
         };
-        write!(f, "{}", s)
+        write!(f, "{s}")
     }
 }

@@ -25,7 +25,7 @@ fn test_base64_standard_encode() {
 
     for (input, expected) in cases {
         let encoded = base64::engine::general_purpose::STANDARD.encode(input);
-        assert_eq!(encoded, expected, "Failed for input: {}", input);
+        assert_eq!(encoded, expected, "Failed for input: {input}");
     }
 }
 
@@ -48,8 +48,7 @@ fn test_base64_standard_decode() {
         assert_eq!(
             String::from_utf8(decoded).unwrap(),
             expected,
-            "Failed for input: {}",
-            input
+            "Failed for input: {input}"
         );
     }
 }
@@ -94,7 +93,7 @@ fn test_base64url_encode() {
 
     for (input, expected) in cases {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input);
-        assert_eq!(encoded, expected, "Failed for input: {}", input);
+        assert_eq!(encoded, expected, "Failed for input: {input}");
     }
 }
 
@@ -117,8 +116,7 @@ fn test_base64url_decode() {
         assert_eq!(
             String::from_utf8(decoded).unwrap(),
             expected,
-            "Failed for input: {}",
-            input
+            "Failed for input: {input}"
         );
     }
 }
@@ -513,7 +511,7 @@ fn test_hash_code_deterministic() {
 // ============================================================================
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn test_hex_decode(s: &str) -> Result<Vec<u8>, &'static str> {

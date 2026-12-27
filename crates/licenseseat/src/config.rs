@@ -149,6 +149,10 @@ pub struct Config {
     /// Default: false
     pub debug: bool,
 
+    /// Optional version for license decisions, independent of telemetry.
+    /// Must contain 1–64 visible ASCII characters when set.
+    pub software_version: Option<String>,
+
     /// User-provided app version for telemetry.
     pub app_version: Option<String>,
 
@@ -182,6 +186,7 @@ impl Default for Config {
             max_clock_skew: Duration::from_secs(300), // 5 minutes
             telemetry_enabled: true,
             debug: false,
+            software_version: None,
             app_version: None,
             app_build: None,
         }
@@ -229,6 +234,7 @@ impl std::fmt::Debug for Config {
             .field("max_clock_skew", &self.max_clock_skew)
             .field("telemetry_enabled", &self.telemetry_enabled)
             .field("debug", &self.debug)
+            .field("software_version", &self.software_version)
             .field("app_version", &self.app_version)
             .field("app_build", &self.app_build)
             .finish()
@@ -384,6 +390,11 @@ impl Config {
             || self.request_timeout > Duration::from_secs(300)
             || self.max_retries > 10
             || self.retry_delay > Duration::from_secs(60)
+            || self.software_version.as_deref().is_some_and(|version| {
+                version.is_empty()
+                    || version.len() > 64
+                    || !version.bytes().all(|byte| byte.is_ascii_graphic())
+            })
             || self
                 .app_version
                 .as_deref()

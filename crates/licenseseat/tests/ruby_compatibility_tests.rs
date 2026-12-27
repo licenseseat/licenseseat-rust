@@ -244,10 +244,8 @@ async fn ruby_machine_file_rejects_signature_fingerprint_and_product_substitutio
         .map(|chunk| std::str::from_utf8(chunk).unwrap())
         .collect::<Vec<_>>()
         .join("\n");
-    tampered.certificate = format!(
-        "-----BEGIN MACHINE FILE-----\n{}\n-----END MACHINE FILE-----",
-        wrapped
-    );
+    tampered.certificate =
+        format!("-----BEGIN MACHINE FILE-----\n{wrapped}\n-----END MACHINE FILE-----");
     let mut events = sdk.subscribe();
     let tampered_result = sdk
         .verify_machine_file(&tampered, None, None, None)
@@ -464,19 +462,28 @@ async fn rate_limited_offline_restore_keeps_rechecking_authoritative_state() {
         "a 429 still proves API reachability"
     );
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let health_requests = server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|request| request.method.as_str() == "GET" && request.url.path() == "/health")
-        .count();
+    // Wait for the recheck itself. A fixed wall-clock sleep can expire
+    // while the scheduler is still processing the first loopback request.
+    let rechecked = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let count = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|request| {
+                    request.method.as_str() == "GET" && request.url.path() == "/health"
+                })
+                .count();
+            if count >= 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     restored_sdk.stop_background_tasks();
-    assert!(
-        health_requests >= 2,
-        "offline state should recheck after rate limiting; saw {health_requests} health requests"
-    );
+    rechecked.expect("offline state should recheck after rate limiting");
 }
 
 #[tokio::test]

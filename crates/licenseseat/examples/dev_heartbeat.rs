@@ -50,10 +50,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(30);
 
     println!("Configuration:");
-    println!("  Product: {}", product_slug);
+    println!("  Product: {product_slug}");
     println!("  License: {}...", &license_key[..8.min(license_key.len())]);
-    println!("  Base URL: {}", base_url);
-    println!("  Heartbeat interval: {}s\n", heartbeat_interval);
+    println!("  Base URL: {base_url}");
+    println!("  Heartbeat interval: {heartbeat_interval}s\n");
 
     // Build SDK configuration
     let config = Config {
@@ -99,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("[EVENT] Deactivation failed");
                 }
                 kind => {
-                    println!("[EVENT] {:?}", kind);
+                    println!("[EVENT] {kind:?}");
                 }
             }
         }
@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  Activation ID: {:?}", license.activation_id);
         }
         Err(e) => {
-            println!("  Activation error: {}", e);
+            println!("  Activation error: {e}");
             return Ok(());
         }
     }
@@ -134,7 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            println!("  Validation error: {}", e);
+            println!("  Validation error: {e}");
         }
     }
 
@@ -150,13 +150,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interval.tick().await;
             heartbeat_count += 1;
 
-            print!("[{}] Sending heartbeat... ", heartbeat_count);
+            print!("[{heartbeat_count}] Sending heartbeat... ");
             match sdk_clone.heartbeat().await {
                 Ok(response) => {
                     println!("OK (received_at: {})", response.received_at);
                 }
                 Err(e) => {
-                    println!("FAILED: {}", e);
+                    println!("FAILED: {e}");
                 }
             }
         }
@@ -178,10 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  License deactivated successfully!");
         }
         Err(e) => {
-            println!(
-                "  Deactivation error: {} (this is normal if already deactivated)",
-                e
-            );
+            println!("  Deactivation error: {e} (this is normal if already deactivated)");
         }
     }
 

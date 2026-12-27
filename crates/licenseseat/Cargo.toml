@@ -17,7 +17,8 @@ readme = "README.md"
 default = ["rustls", "offline"]
 rustls = ["reqwest/rustls-tls"]
 native-tls = ["reqwest/native-tls"]
-offline = ["dep:ed25519-dalek", "dep:base64", "dep:aes-gcm"]  # Machine-file + offline-token validation
+# Machine-file and offline-token validation
+offline = ["dep:ed25519-dalek", "dep:curve25519-dalek", "dep:base64", "dep:aes-gcm"]
 
 [dependencies]
 # Serialization
@@ -41,16 +42,16 @@ chrono.workspace = true
 
 # Crypto (optional, for offline validation)
 ed25519-dalek = { workspace = true, optional = true }
+# ed25519-dalek 3 also accepts 5.0.0. Constrain its existing dependency
+# for clients with older lockfiles (RUSTSEC-2026-0620), without extra features.
+curve25519-dalek = { version = "5.1.0", optional = true, default-features = false }
 base64 = { workspace = true, optional = true }
 sha2.workspace = true
 uuid.workspace = true
 aes-gcm = { version = "0.10", optional = true }
 
-# Device fingerprinting
-machine-uid = "0.5"
-
 # URL handling
-url = "2"
+url = "2.5.9"
 
 # Cache directory
 dirs = "5"
@@ -59,6 +60,10 @@ fs4 = "1.1"
 
 # Hostname for device ID fallback
 hostname = "0.4"
+
+# Opt-in platform identifier helpers are compiled only on these targets.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+machine-uid = "0.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

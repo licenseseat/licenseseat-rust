@@ -297,8 +297,9 @@ impl LicenseSeat {
         let effective_prefix = LicenseCache::normalized_prefix(&effective_storage_prefix(&config));
         let cache = LicenseCache::new(&effective_prefix, config.storage_path.clone());
         cache.initialize()?;
-        let mut startup_license = cache.get_license_for_initialization()?;
-        if effective_prefix != configured_prefix && startup_license.is_none() {
+        if effective_prefix != configured_prefix
+            && cache.get_license_for_initialization()?.is_none()
+        {
             let legacy_cache = LicenseCache::new(&configured_prefix, config.storage_path.clone());
             if legacy_cache
                 .get_license_for_initialization()?
@@ -308,29 +309,9 @@ impl LicenseSeat {
                 })
             {
                 cache.migrate_from(&legacy_cache)?;
-                startup_license = cache.get_license_for_initialization()?;
             }
         }
-        // Persisted HTTPS response fields are writable local recovery hints,
-        // never an authorization root. Keep only the activation identity that
-        // is required to revalidate the same seat; a fresh process must obtain
-        // an online decision or verify a signed offline artifact before it can
-        // expose trusted status or entitlements.
-        if let Some(license) = startup_license.as_mut() {
-            // A persisted denial is safe to retain: local tampering can only
-            // remove access, and retaining the tombstone prevents an older
-            // signed artifact from resurrecting access after revocation or
-            // reset. Positive unsigned decisions are always discarded.
-            if license
-                .validation
-                .as_ref()
-                .is_none_or(|validation| validation.valid)
-            {
-                license.validation = None;
-            }
-            license.trusted_license = None;
-            cache.set_license(license)?;
-        }
+        let startup_license = cache.prepare_startup_license()?;
         config.storage_prefix = effective_prefix;
         let fingerprint = config
             .device_identifier
@@ -576,9 +557,12 @@ impl LicenseSeat {
                 // Re-activating the current activation and being told "not
                 // entitled" is the same decision as a validate denial.
                 if let Some(identity) = current_identity.as_ref() {
-                    if let Err(record_error) =
-                        self.record_lifecycle_authoritative_denial(identity, error)
-                    {
+                    if let Err(record_error) = self.record_lifecycle_authoritative_denial(
+                        &self.inner.current_activation_operation,
+                        operation,
+                        identity,
+                        error,
+                    ) {
                         self.emit(Event::with_error(
                             EventKind::SdkError,
                             record_error.to_string(),
@@ -954,8 +938,14 @@ impl LicenseSeat {
         let mut body = fingerprint_alias_payload(&resolved_fingerprint, true);
         body["license_key"] = serde_json::json!(license_key);
 
-        let outcome = match self.post::<DeactivationResponse>(&path, Some(body)).await {
-            Ok(response) => (|| -> Result<()> {
+        let outcome = match self.post::<serde_json::Value>(&path, Some(body)).await {
+            Ok(receipt) => (|| -> Result<()> {
+                if receipt.get("error").is_some() || receipt.get("errors").is_some() {
+                    return Err(Error::InvalidResponse(
+                        "deactivation response also reports an error".into(),
+                    ));
+                }
+                let response: DeactivationResponse = serde_json::from_value(receipt)?;
                 let _state_guard = self.lock_state_for_commit();
                 self.ensure_current_target_operation(
                     &self.inner.current_deactivation_operation,
@@ -975,19 +965,12 @@ impl LicenseSeat {
                 Ok(())
             })(),
             Err(error) => {
-                // Treat certain errors as success (already deactivated, not found, etc.)
                 let idempotent = if let Error::Api { status, code, .. } = &error {
                     let normalized_code = code.as_deref().map(str::to_ascii_lowercase);
                     match *status {
-                        404 => normalized_code.as_deref().is_some_and(|code| {
-                            matches!(
-                                code,
-                                "license_not_found"
-                                    | "activation_not_found"
-                                    | "already_deactivated"
-                            )
+                        404 | 410 => normalized_code.as_deref().is_some_and(|code| {
+                            matches!(code, "activation_not_found" | "already_deactivated")
                         }),
-                        410 => true,
                         422 => normalized_code.as_deref().is_some_and(|code| {
                             matches!(
                                 code,
@@ -1077,12 +1060,13 @@ impl LicenseSeat {
         Ok(())
     }
 
-    /// Record an authoritative denial returned by a lifecycle request that has
-    /// no operation slot of its own (activation, machine-file checkout, offline
-    /// token) when it concerns the exact current activation.
+    /// A delayed lifecycle error can revoke authority only while its operation
+    /// and the activation it targeted are both still current.
     #[cfg_attr(not(feature = "offline"), allow(dead_code))]
     fn record_lifecycle_authoritative_denial(
         &self,
+        slot: &AtomicU64,
+        operation: u64,
         identity: &LicenseIdentity,
         error: &Error,
     ) -> Result<()> {
@@ -1090,6 +1074,15 @@ impl LicenseSeat {
             return Ok(());
         }
         let _state_guard = self.lock_state_for_commit();
+        if slot.load(Ordering::SeqCst) != operation
+            || self
+                .inner
+                .current_license_state_operation
+                .load(Ordering::SeqCst)
+                > operation
+        {
+            return Ok(());
+        }
         let Some(license) = self
             .current_license()
             .filter(|license| license.identity() == *identity)
@@ -1743,7 +1736,7 @@ impl LicenseSeat {
         let snapshot = self.state_snapshot();
         result.status = snapshot.status;
         result.restored = result.status.is_active();
-        result.license = self.current_license();
+        result.license = snapshot.license;
         result.validation = snapshot.validation;
 
         result
@@ -2574,6 +2567,51 @@ impl LicenseSeat {
         }
     }
 
+    /// Count time spent closed towards the first refresh. Cached timestamps
+    /// only affect scheduling, never authorization or signature verification.
+    #[cfg(feature = "offline")]
+    fn initial_refresh_delay(&self, interval: Duration) -> Duration {
+        if interval.is_zero()
+            || !matches!(
+                self.state_snapshot().trusted_source,
+                Some(TrustedLicenseSource::OnlineResponse)
+            )
+        {
+            return interval;
+        }
+        let (issued, expires) = if let Some(file) = self.inner.cache.get_machine_file() {
+            let Some(issued) = file.issued_at.map(|time| time.timestamp()) else {
+                return Duration::ZERO;
+            };
+            let expires = file
+                .expires_at
+                .map(|time| time.timestamp())
+                .unwrap_or_else(|| issued.saturating_add(file.ttl));
+            (issued, expires)
+        } else if let Some(token) = self
+            .inner
+            .cache
+            .get_offline_token()
+            .filter(|_| self.inner.config.enable_legacy_offline_tokens)
+        {
+            (token.token.iat, token.token.exp)
+        } else {
+            // A new activation owns a separate, cancellable initial sync.
+            return interval;
+        };
+        let now = Utc::now().timestamp();
+        if issued <= 0 || issued > now || expires <= issued {
+            return Duration::ZERO;
+        }
+        let mut lifetime = expires.saturating_sub(issued);
+        if self.inner.config.max_offline_days > 0 {
+            lifetime = lifetime.min(i64::from(self.inner.config.max_offline_days) * 86_400);
+        }
+        let refresh_after =
+            interval.min(Duration::from_secs((lifetime / 3).clamp(1, 86_400) as u64));
+        refresh_after.saturating_sub(Duration::from_secs(now.saturating_sub(issued) as u64))
+    }
+
     /// Offline asset refresh loop.
     #[cfg(feature = "offline")]
     async fn offline_refresh_loop(
@@ -2583,9 +2621,12 @@ impl LicenseSeat {
         mut cancel: watch::Receiver<()>,
     ) {
         debug!("Offline refresh loop started with interval {:?}", interval);
+        let mut delay = weak.upgrade().map_or(interval, |inner| {
+            Self { inner }.initial_refresh_delay(interval)
+        });
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(delay) => { delay = interval; }
                 changed = cancel.changed() => {
                     let _ = changed;
                     break;
@@ -2724,9 +2765,12 @@ impl LicenseSeat {
             }
             Err(error) => {
                 if let Some(identity) = cached_identity.as_ref() {
-                    if let Err(record_error) =
-                        self.record_lifecycle_authoritative_denial(identity, error)
-                    {
+                    if let Err(record_error) = self.record_lifecycle_authoritative_denial(
+                        &self.inner.current_offline_sync_operation,
+                        operation,
+                        identity,
+                        error,
+                    ) {
                         self.emit(Event::with_error(
                             EventKind::SdkError,
                             record_error.to_string(),
@@ -2890,9 +2934,12 @@ impl LicenseSeat {
             }
             Err(error) => {
                 if let Some(identity) = cached_identity.as_ref() {
-                    if let Err(record_error) =
-                        self.record_lifecycle_authoritative_denial(identity, error)
-                    {
+                    if let Err(record_error) = self.record_lifecycle_authoritative_denial(
+                        &self.inner.current_offline_sync_operation,
+                        operation,
+                        identity,
+                        error,
+                    ) {
                         self.emit(Event::with_error(
                             EventKind::SdkError,
                             record_error.to_string(),
@@ -3147,8 +3194,10 @@ impl LicenseSeat {
 
         debug!("Syncing offline assets");
 
+        // A requested lifetime would override the product's configured
+        // default. Only direct checkout calls should request a specific TTL.
         let machine_file_error = match self
-            .checkout_machine_file(&license.license_key, Some(&license.device_id), Some(30))
+            .checkout_machine_file(&license.license_key, Some(&license.device_id), None)
             .await
         {
             Ok(_) => {
@@ -3172,7 +3221,7 @@ impl LicenseSeat {
         }
 
         let _token = self
-            .generate_offline_token(&license.license_key, Some(&license.device_id), Some(30))
+            .generate_offline_token(&license.license_key, Some(&license.device_id), None)
             .await?;
         if !self.inner.cache.matches_identity(&expected_identity) {
             return Err(Error::OperationSuperseded {
@@ -3928,20 +3977,23 @@ impl LicenseSeat {
         Some(state)
     }
 
-    /// Wall time, floored by the process-wide anti-rollback clock.
+    /// Observe and record time in one critical section. An offline finalizer
+    /// must keep this sample even if the wall clock changes during cache I/O.
     fn process_effective_now(&self) -> chrono::DateTime<Utc> {
-        let floor = *self
+        let mut floor = self
             .inner
             .runtime_clock_floor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let wall_now = Utc::now();
-        match floor {
+        let effective = match *floor {
             Some((observed, at)) => {
                 effective_runtime_time(wall_now, observed, at.elapsed(), observed)
             }
             None => wall_now,
-        }
+        };
+        *floor = Some((effective, Instant::now()));
+        effective
     }
 
     fn raise_runtime_clock_floor(&self, observed: chrono::DateTime<Utc>) {
@@ -3985,6 +4037,13 @@ impl LicenseSeat {
             .recovery_license
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // Use the observer's lock order (state, then floor). No observer can
+        // now put an old state's previous high-water mark back after a reset.
+        let mut runtime = self
+            .inner
+            .runtime_license_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // An authenticated online answer re-anchors process time to the wall
         // clock (as it re-anchors the persisted watermark); every other
         // source inherits the process floor, so an offline re-verification
@@ -3994,17 +4053,11 @@ impl LicenseSeat {
             self.reset_runtime_clock_floor(now);
             now
         } else {
-            let now = self.process_effective_now();
-            self.raise_runtime_clock_floor(now);
-            now
+            self.process_effective_now()
         };
         let next_entitlement_transition_at =
             next_entitlement_transition(&license, &observed_wall_time);
-        *self
-            .inner
-            .runtime_license_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RuntimeLicenseState {
+        *runtime = Some(RuntimeLicenseState {
             license,
             source,
             authorization_expires_at,
@@ -4103,6 +4156,28 @@ impl LicenseSeat {
         let json_body: Option<serde_json::Value> = if let Some(b) = body {
             let mut json_body = serde_json::to_value(&b)?;
 
+            // License version declarations are explicit and independent of telemetry.
+            if let (Some(version), Some(map)) = (
+                self.inner.config.software_version.as_deref(),
+                json_body.as_object_mut(),
+            ) {
+                if method == reqwest::Method::POST
+                    && [
+                        "activate",
+                        "validate",
+                        "heartbeat",
+                        "machine-file",
+                        "offline-token",
+                    ]
+                    .iter()
+                    .any(|action| {
+                        path == build_license_action_path(&self.inner.config.product_slug, action)
+                    })
+                {
+                    map.insert("software_version".into(), serde_json::json!(version));
+                }
+            }
+
             // Add telemetry if enabled
             if self.inner.config.telemetry_enabled {
                 if let serde_json::Value::Object(ref mut map) = json_body {
@@ -4167,7 +4242,13 @@ impl LicenseSeat {
                     }
 
                     let error_body = String::from_utf8_lossy(&response_body);
-                    let (code, message, details) = parse_error_response_text(&error_body);
+                    let slug = &self.inner.config.product_slug;
+                    let deactivation_status = (matches!(status, 404 | 410 | 422)
+                        && method == reqwest::Method::POST
+                        && path == build_license_action_path(slug, "deactivate"))
+                    .then_some(status);
+                    let (code, message, details) =
+                        parse_error_response_text(&error_body, deactivation_status);
                     let message = sanitize_api_error_message(&message);
 
                     let error = Error::api(status, code, message, details);
@@ -4265,6 +4346,7 @@ fn verify_validation_response(
     cached_identity: Option<&LicenseIdentity>,
 ) -> Result<()> {
     if result.object != "validation_result"
+        || (result.license.status == "not_started" && result.activation.is_some())
         || result
             .code
             .as_deref()
@@ -4427,8 +4509,13 @@ fn license_response_schema_is_valid(license: &LicenseResponse) -> bool {
         && safe_text(&license.product.name, 1, 255)
         && matches!(
             license.status.as_str(),
-            "pending" | "active" | "suspended" | "revoked" | "expired"
+            "pending" | "active" | "suspended" | "revoked" | "expired" | "not_started" | "canceled"
         )
+        && (license.status != "not_started"
+            || (license.starts_at.is_none()
+                && license.expires_at.is_none()
+                && license.active_seats == 0
+                && license.active_entitlements.is_empty()))
         && matches!(
             license.mode.as_str(),
             "hardware_locked" | "floating" | "named_user"
@@ -4721,6 +4808,7 @@ fn build_http_client(config: &Config) -> Result<reqwest::Client> {
 
 fn parse_error_response_text(
     body: &str,
+    deactivation_status: Option<u16>,
 ) -> (
     Option<String>,
     String,
@@ -4732,7 +4820,20 @@ fn parse_error_response_text(
     }
 
     if let Ok(json) = crate::strict_json::parse(trimmed.as_bytes()) {
-        return parse_error_response(&json);
+        let (mut code, message, details) = parse_error_response(&json);
+        // A deactivation code can also delete a persisted activation. Do
+        // not use a preferred code if multiple error formats compete.
+        if deactivation_status.is_some() && ambiguous_deactivation_error(&json) {
+            return (None, message, details);
+        }
+        // Match the exact legacy receipt before display text is trimmed.
+        if deactivation_status == Some(404)
+            && json["error"]["code"] == "not_found"
+            && json["error"]["message"] == "Activation not found."
+        {
+            code = Some("activation_not_found".into());
+        }
+        return (code, message, details);
     }
 
     let prefix = trimmed
@@ -4745,6 +4846,15 @@ fn parse_error_response_text(
     }
 
     (None, "Request failed".into(), None)
+}
+
+fn ambiguous_deactivation_error(body: &serde_json::Value) -> bool {
+    let flat = body.get("code").is_some() || body.get("message").is_some();
+    let nested = body.get("error").is_some();
+    match body.get("errors") {
+        Some(errors) => flat || nested || errors.as_array().is_none_or(|items| items.len() != 1),
+        None => flat && nested,
+    }
 }
 
 fn sanitize_api_error_message(message: &str) -> String {
@@ -5752,6 +5862,8 @@ fn is_authoritative_invalidation_error(error: &Error) -> bool {
                 | "license_revoked"
                 | "license_suspended"
                 | "not_active"
+                | "not_started"
+                | "license_not_started"
                 | "revoked"
                 | "suspended"
         )
@@ -5953,6 +6065,41 @@ mod runtime_state_tests {
         assert_eq!(validation.code.as_deref(), Some("offline_artifact_expired"));
     }
 
+    #[test]
+    fn delayed_reactivation_error_cannot_overwrite_a_newer_validation() {
+        let sdk = sdk();
+        let license = license_without_expiring_entitlements();
+        sdk.inner
+            .cache
+            .commit_activation(&license, Utc::now().timestamp())
+            .unwrap();
+        let slot = &sdk.inner.current_activation_operation;
+        let old = sdk.begin_license_operation(slot);
+        sdk.begin_license_operation(&sdk.inner.current_validation_operation);
+        sdk.set_runtime_license_state(license.clone(), TrustedLicenseSource::OnlineResponse);
+        let denied = crate::error::Error::api(403, Some("not_entitled".into()), "Denied", None);
+        sdk.record_lifecycle_authoritative_denial(slot, old, &license.identity(), &denied)
+            .unwrap();
+        assert!(sdk.status().is_active());
+        assert!(
+            sdk.inner
+                .cache
+                .get_license()
+                .unwrap()
+                .validation
+                .unwrap()
+                .valid
+        );
+    }
+
+    #[test]
+    fn offline_finalization_records_its_sample_before_state_installation() {
+        let sdk = sdk();
+        let sample = sdk.process_effective_now();
+        let floor = sdk.inner.runtime_clock_floor.lock().unwrap();
+        assert!(floor.as_ref().is_some_and(|(wall, _)| *wall >= sample));
+    }
+
     /// An authenticated online answer re-anchors process time to the wall
     /// clock, mirroring how it re-anchors the persisted watermark.
     #[test]
@@ -6101,6 +6248,87 @@ mod activation_sync_tests {
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn restart_refreshes_an_old_grant_without_waiting_another_72_hours() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = Config::new("test-api-key", "test-product");
+        config.api_base_url = server.uri();
+        config.storage_path = Some(storage.path().into());
+        config.device_identifier = Some("device-123".into());
+        config.auto_validate_interval = Duration::ZERO;
+        config.heartbeat_interval = Duration::ZERO;
+        config.network_recheck_interval = Duration::ZERO;
+        config.offline_token_refresh_interval = Duration::from_secs(72 * 3600);
+        config.max_offline_days = 7;
+        config.max_retries = 0;
+        config.telemetry_enabled = false;
+        config.software_version = Some("3.2.1".into());
+        let mut license = license_with_entitlements(&[]);
+        license.device_id = "device-123".into();
+        let mut response = serde_json::json!(license.validation.as_ref().unwrap());
+        response["activation"] = serde_json::json!({
+            "object": "activation", "id": "act_1", "device_id": "device-123",
+            "license_key": "KEY", "activated_at": license.activated_at,
+        });
+        Mock::given(method("POST"))
+            .and(path("/products/test-product/licenses/validate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/products/test-product/licenses/machine-file"))
+            .and(body_partial_json(
+                serde_json::json!({"software_version": "3.2.1"}),
+            ))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let now = chrono::Utc::now();
+        let mut file = crate::models::MachineFile {
+            license_key: "KEY".into(),
+            fingerprint: "device-123".into(),
+            issued_at: Some(now - chrono::Duration::hours(48)),
+            expires_at: Some(now + chrono::Duration::days(28)),
+            ..Default::default()
+        };
+        {
+            let sdk = LicenseSeat::try_new(config.clone()).unwrap();
+            sdk.inner.cache.set_license(&license).unwrap();
+            sdk.inner.cache.set_machine_file(&file).unwrap();
+            // The cache alone must never trigger network activity.
+            assert_eq!(
+                sdk.initial_refresh_delay(Duration::from_secs(120)),
+                Duration::from_secs(120)
+            );
+        }
+        let sdk = LicenseSeat::try_new(config).unwrap();
+        let restored = sdk.restore_license().await;
+        assert!(restored.restored, "{:?}", restored.error);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stale grant should trigger an immediate checkout");
+        sdk.stop_background_tasks();
+        server.verify().await;
+        file.issued_at = Some(now);
+        sdk.inner.cache.set_machine_file(&file).unwrap();
+        assert!(
+            sdk.initial_refresh_delay(Duration::from_secs(72 * 3600))
+                > Duration::from_secs(23 * 3600)
+        );
+        file.expires_at = Some(now + chrono::Duration::hours(3));
+        sdk.inner.cache.set_machine_file(&file).unwrap();
+        assert!(
+            sdk.initial_refresh_delay(Duration::from_secs(72 * 3600)) <= Duration::from_secs(3600)
+        );
+        assert_eq!(sdk.initial_refresh_delay(Duration::ZERO), Duration::ZERO);
+    }
 
     #[tokio::test]
     async fn deactivation_interrupts_activation_sync_backoff() {

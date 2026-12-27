@@ -57,6 +57,10 @@ export interface EntitlementStatus {
 export interface Entitlement {
   key: string;
   expiresAt?: string;
+  /** Inclusive lower bound on the updates entitlement, when supplied. */
+  minimumVersion?: string;
+  /** Exclusive upper bound on the updates entitlement, when supplied. */
+  belowVersion?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -317,6 +321,7 @@ export interface LicenseSeatAdminConfig {
   maxClockSkewSeconds: number;
   telemetryEnabled: boolean;
   debug: boolean;
+  softwareVersion?: string;
   appVersion?: string;
   appBuild?: string;
 }

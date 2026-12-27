@@ -2,6 +2,51 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Upgrading
+
+- Standalone Rust apps need only `licenseseat` 0.7.0. The native Tauri plugin and `@licenseseat/tauri-plugin` guest are released separately. Check availability and the required Rust version before upgrading the pair.
+- When upgrading exhaustive Rust struct literals, add `software_version: None` to configurations and `minimum_version: None` to entitlements if no value is available. The wire fields remain optional.
+
+### Changed
+
+- Declare `software_version` in Rust or `softwareVersion` in Tauri independently of telemetry for activation, validation, heartbeats and offline-grant requests. Renderer entitlements can include `minimumVersion` and `belowVersion`.
+- Retain authoritative refusals during restore, delayed offline refreshes and cross-process cache replacement. Refresh an aging grant after startup without resetting its entire interval.
+- Use the plan's default lifetime for automatic machine-file refresh and optional legacy tokens. Direct requests can still specify a lifetime.
+
+- Limit the optional device helper to Mac and Windows, and keep the Tauri
+  build helper out of runtime dependencies.
+
+- Prevent the x64 MinGW linker from auto-exporting Rust internals in the
+  Tauri plugin DLL. Large debug builds could exceed the Windows export limit.
+
+- Update offline verification to ed25519-dalek 3. The offline feature
+  requires curve25519-dalek 5.1.0 or later. No license wire format changes.
+
+- Require patched JSON, URL and Tauri cookie dependencies in applications
+  using their own lockfiles. The Rust minimum versions remain unchanged.
+
+- Tauri apps using `init_with_config` can omit the JSON plugin section.
+  Tauri passes a missing section as null before plugin setup runs.
+  JSON-only initialization still requires a publishable key and product slug.
+
+### Fixed
+
+- Accept positive integer activation IDs from Rails for activation, validation and deactivation while keeping the public ID type as a string.
+- Return the server's validation decision for licenses waiting for first activation and for canceled licenses. A waiting key cannot grant access.
+- `deactivate()` clears the matching local activation on HTTP 404 with
+  `error.code` set to `activation_not_found`. Older servers return
+  `error.code` set to `not_found` with the exact `error.message`
+  `Activation not found.` on this endpoint. The SDK also accepts that pair.
+  Other `not_found` responses leave the local activation in place.
+- `error::codes` now holds the codes the server sends: `LICENSE_EXPIRED` is
+  `"expired"`, `LICENSE_SUSPENDED` is `"suspended"`, `LICENSE_REVOKED` is
+  `"revoked"` (they were `license_…`, which never matched). New:
+  `LICENSE_NOT_ACTIVE` (`"not_active"`) and `RATE_LIMIT_EXCEEDED`.
+  `DEVICE_MISMATCH`, `ALREADY_DEACTIVATED` and `INVALID_API_KEY` are
+  deprecated: the server never sends them.
+
 ## [0.6.5] - 2026-11-07
 
 ### Fixed
