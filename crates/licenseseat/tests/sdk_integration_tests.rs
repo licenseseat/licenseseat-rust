@@ -581,6 +581,137 @@ async fn test_activation_success() {
 }
 
 #[tokio::test]
+async fn integer_activation_ids_round_trip_through_the_full_lifecycle() {
+    // Above the exact integer range of f64. The SDK must not round IDs.
+    let id = 9_007_199_254_740_993_u64;
+    let key = "TEST-LICENSE-KEY";
+    let server = MockServer::start().await;
+    let mut activation = activation_response(key, "device-123");
+    activation["id"] = json!(id);
+    let mut validation = validation_response(true, key);
+    validation["activation"]["id"] = json!(id);
+    let mut deactivation = deactivation_response();
+    deactivation["activation_id"] = json!(id);
+    for (action, status, response) in [
+        ("activate", 201, activation),
+        ("validate", 200, validation),
+        ("deactivate", 200, deactivation),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/products/test-product/licenses/{action}")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let sdk = LicenseSeat::new(test_config(&server.uri()));
+    assert_eq!(
+        sdk.activate(key).await.unwrap().activation_id,
+        id.to_string()
+    );
+    let result = sdk.validate().await.unwrap();
+    assert!(result.valid);
+    assert_eq!(result.activation.unwrap().id, id.to_string());
+    sdk.deactivate().await.unwrap();
+    assert!(sdk.current_license().is_none());
+}
+
+#[test]
+fn integer_activation_ids_reject_invalid_wire_types() {
+    for id in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!(null),
+    ] {
+        let mut activation = activation_response("TEST-LICENSE-KEY", "device-123");
+        activation["id"] = id.clone();
+        assert!(serde_json::from_value::<licenseseat::ActivationResponse>(activation).is_err());
+        let mut nested = validation_response(true, "TEST-LICENSE-KEY");
+        nested["activation"]["id"] = id.clone();
+        assert!(serde_json::from_value::<licenseseat::ValidationResult>(nested).is_err());
+        let mut deactivation = deactivation_response();
+        deactivation["activation_id"] = id;
+        assert!(serde_json::from_value::<licenseseat::DeactivationResponse>(deactivation).is_err());
+    }
+}
+
+#[tokio::test]
+async fn unused_keys_return_the_server_code_without_granting_access() {
+    for (status, code) in [
+        ("not_started", "not_started"),
+        ("revoked", "revoked"),
+        ("suspended", "suspended"),
+        ("canceled", "not_active"),
+    ] {
+        let server = MockServer::start().await;
+        let key = "TEST-LICENSE-KEY";
+        let mut response = validation_response(false, key);
+        response["license"]["status"] = json!(status);
+        response["license"]["active_seats"] = json!(0);
+        response["code"] = json!(code);
+        response["message"] = json!("No active term.");
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/validate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .mount(&server)
+            .await;
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        let result = sdk.validate_key(key).await.unwrap();
+        assert!(!result.valid);
+        assert_eq!(result.code.as_deref(), Some(code));
+        assert!(result.license.starts_at.is_none());
+        assert!(result.license.expires_at.is_none());
+        assert!(!sdk.status().is_active());
+        assert!(sdk.current_license().is_none());
+    }
+}
+
+#[tokio::test]
+async fn unused_keys_cannot_claim_an_activation_or_active_term() {
+    for field in [
+        "valid",
+        "activation",
+        "active_seats",
+        "starts_at",
+        "expires_at",
+        "active_entitlements",
+    ] {
+        let server = MockServer::start().await;
+        let key = "TEST-LICENSE-KEY";
+        let mut response = validation_response(false, key);
+        response["license"]["status"] = json!("not_started");
+        response["license"]["active_seats"] = json!(0);
+        response["code"] = json!("not_started");
+        match field {
+            "valid" => response["valid"] = json!(true),
+            "activation" => {
+                response["activation"] = validation_response(true, key)["activation"].clone()
+            }
+            "active_seats" => response["license"][field] = json!(1),
+            "active_entitlements" => {
+                response["license"][field] = json!([entitlement_json("export")])
+            }
+            _ => response["license"][field] = json!(Utc::now().to_rfc3339()),
+        }
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/validate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .mount(&server)
+            .await;
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        assert!(matches!(
+            sdk.validate_key(key).await,
+            Err(licenseseat::Error::InvalidResponse(_))
+        ));
+        assert!(sdk.current_license().is_none());
+    }
+}
+
+#[tokio::test]
 async fn test_activation_caches_license() {
     let server = MockServer::start().await;
     let license_key = "TEST-LICENSE-KEY";
@@ -983,6 +1114,40 @@ async fn test_deactivation_success() {
 
     // License should be cleared
     assert!(sdk.current_license().is_none());
+}
+
+#[tokio::test]
+async fn mixed_success_and_error_cannot_confirm_deactivation() {
+    for field in ["error", "errors", "metadata"] {
+        let server = MockServer::start().await;
+        let key = "TEST-LICENSE-KEY";
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/activate"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(activation_response(key, "device-123")),
+            )
+            .mount(&server)
+            .await;
+
+        let mut receipt = deactivation_response();
+        receipt[field] = match field {
+            "error" => json!({"code": "license_not_found"}),
+            "errors" => json!([{"code": "license_not_found"}]),
+            _ => json!({"error": "diagnostic"}),
+        };
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/deactivate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .mount(&server)
+            .await;
+
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        sdk.activate(key).await.unwrap();
+        let result = sdk.deactivate().await;
+        assert_eq!(result.is_ok(), field == "metadata");
+        assert_eq!(sdk.current_license().is_some(), field != "metadata");
+        sdk.stop_background_tasks();
+    }
 }
 
 #[tokio::test]
@@ -1622,6 +1787,7 @@ async fn test_offline_restore_does_not_reuse_unsigned_heartbeat_metadata() {
 
     let mut offline_config = online_config.clone();
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     let restored_sdk = LicenseSeat::new(offline_config);
     let restore = restored_sdk.restore_license().await;
 
@@ -1755,6 +1921,7 @@ async fn signed_offline_runtime_grant_expires_without_process_restart() {
 
     let mut offline_config = online_config;
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     offline_config.max_retries = 0;
     offline_config.retry_delay = Duration::ZERO;
     let offline_sdk = LicenseSeat::try_new(offline_config).unwrap();
@@ -2649,6 +2816,7 @@ async fn test_verify_machine_file_and_restore_offline() {
 
     let mut offline_config = online_config.clone();
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     let restored_sdk = LicenseSeat::new(offline_config);
     let restore = restored_sdk.restore_license().await;
 
@@ -2716,6 +2884,7 @@ async fn activation_sync_retries_without_periodic_workers_and_restores_offline()
     drop(sdk);
 
     config.api_base_url = "http://127.0.0.1:9".into();
+    config.request_timeout = Duration::from_millis(100);
     let restored = LicenseSeat::try_new(config)
         .unwrap()
         .restore_license()
@@ -2790,6 +2959,7 @@ async fn test_offline_restore_does_not_reuse_unsigned_activation_metadata_when_s
 
     let mut offline_config = online_config.clone();
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     let restored_sdk = LicenseSeat::new(offline_config);
     let restore = restored_sdk.restore_license().await;
 
@@ -2870,6 +3040,7 @@ async fn test_offline_restore_does_not_reuse_unsigned_validation_metadata_when_s
 
     let mut offline_config = online_config.clone();
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     let restored_sdk = LicenseSeat::new(offline_config);
     let restore = restored_sdk.restore_license().await;
 
@@ -2965,6 +3136,7 @@ async fn test_restore_offline_prefers_embedded_machine_file_license_over_cached_
 
     let mut offline_config = online_config.clone();
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     let restored_sdk = LicenseSeat::new(offline_config);
     let restore = restored_sdk.restore_license().await;
 
@@ -3514,6 +3686,7 @@ async fn assert_denial_is_the_current_decision(
 
     let mut offline_config = config.clone();
     offline_config.api_base_url = "http://127.0.0.1:9".into();
+    offline_config.request_timeout = Duration::from_millis(100);
     let relaunched = LicenseSeat::try_new(offline_config).unwrap();
     let restore = relaunched.restore_license().await;
     assert!(
@@ -3647,6 +3820,50 @@ async fn lifecycle_authoritative_denials_are_recorded() {
 
 #[cfg(feature = "offline")]
 #[tokio::test]
+async fn offline_sync_uses_plan_defaults_even_on_a_legacy_host() {
+    let server = MockServer::start().await;
+    let key = "AUTO-REFRESH";
+    let device = "synthetic-installation";
+    Mock::given(method("POST"))
+        .and(path("/products/test-product/licenses/activate"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(activation_response(key, device)))
+        .mount(&server)
+        .await;
+    for endpoint in ["machine-file", "offline-token"] {
+        Mock::given(method("POST"))
+            .and(path_regex(format!(r"/products/.*/licenses/{endpoint}$")))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(api_error_response("unknown_route", "missing")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let mut config = test_config(&server.uri());
+    config.device_identifier = Some(device.into());
+    config.enable_legacy_offline_tokens = true;
+    config.max_retries = 0;
+    let sdk = LicenseSeat::try_new(config).unwrap();
+    let mut events = sdk.subscribe();
+    sdk.activate(key).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap().kind != licenseseat::EventKind::OfflineTokenFetchError {}
+    })
+    .await
+    .expect("legacy fallback was not attempted");
+    server.verify().await;
+    for request in server.received_requests().await.unwrap() {
+        let body: serde_json::Value = request.body_json().unwrap();
+        for field in ["ttl", "ttl_days", "grace_period"] {
+            assert!(body.get(field).is_none(), "unexpected {field}");
+        }
+    }
+}
+
+#[cfg(feature = "offline")]
+#[tokio::test]
 async fn offline_sync_stops_after_a_machine_file_denial() {
     let server = MockServer::start().await;
     let (sdk, _config) =
@@ -3697,7 +3914,7 @@ async fn unpersistable_denial_still_holds_in_process() {
         // A private cache directory, so making it read-only affects no other test.
         let storage = tempfile::tempdir().unwrap();
         let storage_path = storage.path().to_path_buf();
-        let (sdk, _config) = sdk_with_valid_offline_grant_configured(
+        let (sdk, mut config) = sdk_with_valid_offline_grant_configured(
             &server,
             OfflineFallbackMode::Always,
             |config| config.storage_path = Some(storage_path.clone()),
@@ -3741,6 +3958,14 @@ async fn unpersistable_denial_still_holds_in_process() {
         let during_outage = sdk.validate().await;
         let entitled_during_outage = sdk.has_entitlement("pro-features");
         set_immutable(&storage_path, false);
+        drop(sdk);
+        config.api_base_url = "http://127.0.0.1:9".into();
+        config.request_timeout = Duration::from_millis(100);
+        let relaunched = LicenseSeat::try_new(config).unwrap();
+        assert!(
+            !relaunched.restore_license().await.restored,
+            "{label}: revived after relaunch"
+        );
 
         assert!(
             matches!(denied, Err(licenseseat::Error::Cache(_))),

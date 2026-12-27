@@ -31,5 +31,12 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // GNU ld auto-exports every symbol when a DLL has no explicit exports.
+    // In a debug Tauri consumer this can exceed the PE ordinal limit. The
+    // plugin has a Rust API, with no implicit Windows C exports to preserve.
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {
+        println!("cargo::rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+    }
+
     tauri_plugin::Builder::new(COMMANDS).build();
 }

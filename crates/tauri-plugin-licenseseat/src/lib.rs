@@ -16,7 +16,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! tauri-plugin-licenseseat = "0.6.0"
+//! tauri-plugin-licenseseat = "0.7.0"
 //! ```
 //!
 //! Register the plugin in your Tauri app:
@@ -133,7 +133,21 @@ fn parse_offline_fallback_mode(
     }
 }
 
+fn effective_plugin_config<'a>(
+    native: Option<&'a PluginConfig>,
+    json: &'a PluginConfig,
+) -> std::result::Result<&'a PluginConfig, licenseseat::Error> {
+    let config = native.unwrap_or(json);
+    validate_plugin_config(config)?;
+    Ok(config)
+}
+
 fn validate_plugin_config(config: &PluginConfig) -> std::result::Result<(), licenseseat::Error> {
+    if config.api_key.trim().is_empty() || config.product_slug.trim().is_empty() {
+        return Err(licenseseat::Error::Configuration(
+            "apiKey and productSlug are required in plugins.licenseseat or init_with_config".into(),
+        ));
+    }
     if config.timeout_seconds == Some(0) {
         return Err(licenseseat::Error::Configuration(
             "timeoutSeconds must be greater than zero".into(),
@@ -194,10 +208,7 @@ pub fn init_with_config<R: Runtime>(config: PluginConfig) -> TauriPlugin<R, Plug
 fn build_plugin<R: Runtime>(config_override: Option<PluginConfig>) -> TauriPlugin<R, PluginConfig> {
     Builder::<R, PluginConfig>::new("licenseseat")
         .setup(move |app, api| {
-            let config = config_override
-                .clone()
-                .unwrap_or_else(|| api.config().clone());
-            validate_plugin_config(&config)?;
+            let config = effective_plugin_config(config_override.as_ref(), api.config())?;
             let api_key = resolve_env_placeholder(config.api_key.clone(), "apiKey")?;
             let product_slug =
                 resolve_env_placeholder(config.product_slug.clone(), "productSlug")?;
@@ -236,6 +247,10 @@ fn build_plugin<R: Runtime>(config_override: Option<PluginConfig>) -> TauriPlugi
             )?;
             let signing_key_id =
                 resolve_optional_env_placeholder(config.signing_key_id.clone(), "signingKeyId")?;
+            let software_version = resolve_optional_env_placeholder(
+                config.software_version.clone(),
+                "softwareVersion",
+            )?;
             let app_version = resolve_optional_env_placeholder(
                 config
                     .app_version
@@ -291,6 +306,7 @@ fn build_plugin<R: Runtime>(config_override: Option<PluginConfig>) -> TauriPlugi
                 ),
                 debug: config.debug.unwrap_or(false),
                 telemetry_enabled: config.telemetry_enabled.unwrap_or(true),
+                software_version,
                 app_version,
                 app_build,
             };
@@ -380,6 +396,26 @@ fn build_plugin<R: Runtime>(config_override: Option<PluginConfig>) -> TauriPlugi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_json_section_accepts_only_a_valid_native_override() {
+        let absent: PluginConfig = serde_json::from_value(serde_json::Value::Null).unwrap();
+        assert!(effective_plugin_config(None, &absent).is_err());
+        let native = PluginConfig {
+            api_key: "pk_test_example".into(),
+            product_slug: "example".into(),
+            ..Default::default()
+        };
+        assert!(effective_plugin_config(Some(&native), &absent).is_ok());
+        for malformed in [
+            r#"{}"#,
+            r#"{"apiKey":"pk_test"}"#,
+            r#"{"api_key":"pk_test","product_slug":"test"}"#,
+            r#""unexpected""#,
+        ] {
+            assert!(serde_json::from_str::<PluginConfig>(malformed).is_err());
+        }
+    }
 
     #[test]
     fn fallback_mode_parser_accepts_documented_and_legacy_spellings() {

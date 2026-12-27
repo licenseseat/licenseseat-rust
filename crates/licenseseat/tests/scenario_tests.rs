@@ -270,36 +270,146 @@ async fn test_scenario_deactivate_already_deactivated() {
     assert!(sdk.current_license().is_none());
 }
 
-/// What the server sends when this device's activation was already removed
-/// (for example from the dashboard): the generic `not_found` with the
-/// engine's message. It never sends `activation_not_found`.
+/// Current servers use a dedicated code. Older servers used one exact
+/// code/message pair inside the error object.
 #[tokio::test]
 async fn test_scenario_deactivate_activation_already_gone_on_server() {
-    let server = MockServer::start().await;
+    for error in [
+        json!({"code": "activation_not_found"}),
+        json!({"code": "activation_not_found", "message": "No activation remains."}),
+        json!({"code": "not_found", "message": "Activation not found."}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/activate"))
+            .respond_with(activation_responder())
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/deactivate"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({ "error": error })))
+            .mount(&server)
+            .await;
 
-    Mock::given(method("POST"))
-        .and(path_regex(r"/products/.*/licenses/activate"))
-        .respond_with(activation_responder())
-        .mount(&server)
-        .await;
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        sdk.activate("GONE-ACTIVATION-KEY").await.unwrap();
+        assert!(sdk.deactivate().await.is_ok());
+        assert!(sdk.current_license().is_none());
+        sdk.stop_background_tasks();
+    }
+}
 
-    Mock::given(method("POST"))
-        .and(path_regex(r"/products/.*/licenses/deactivate"))
-        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
-            "error": { "code": "not_found", "message": "Activation not found." }
-        })))
-        .mount(&server)
-        .await;
+#[tokio::test]
+async fn deactivation_does_not_match_normalized_legacy_errors() {
+    for body in [
+        json!({"error": {"code": "not_found", "message": " Activation not found."}}),
+        json!({"error": {"code": "not_found", "message": "Activation not found. "}}),
+        json!({"code": "not_found", "message": "Activation not found."}),
+        json!({"errors": [{"code": "not_found", "detail": "Activation not found."}]}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/activate"))
+            .respond_with(activation_responder())
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/deactivate"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(body))
+            .mount(&server)
+            .await;
 
-    let sdk = LicenseSeat::new(test_config(&server.uri()));
-    sdk.activate("GONE-ACTIVATION-KEY").await.unwrap();
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        sdk.activate("DEVICE-KEY").await.unwrap();
+        let err = sdk.deactivate().await.unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("not_found"));
+        assert!(sdk.current_license().is_some());
+        sdk.stop_background_tasks();
+    }
+}
 
-    assert!(sdk.deactivate().await.is_ok());
-    assert!(sdk.current_license().is_none());
+#[tokio::test]
+async fn conflicting_deactivation_receipts_cannot_clear_the_current_license() {
+    for (status, body) in [
+        (
+            404,
+            json!({"code": "license_not_found", "error": {"code": "activation_not_found"}}),
+        ),
+        (
+            404,
+            json!({"code": "license_not_found", "error": {"code": "not_found", "message": "Activation not found."}}),
+        ),
+        (
+            404,
+            json!({"error": {"code": "license_not_found"}, "errors": [{"code": "activation_not_found"}]}),
+        ),
+        (
+            404,
+            json!({"errors": [{"code": "activation_not_found"}, {"code": "tenant_not_found"}]}),
+        ),
+        (
+            410,
+            json!({"error": {"code": "already_deactivated"}, "code": "gone"}),
+        ),
+        (
+            422,
+            json!({"message": "Unrelated failure", "error": {"code": "already_deactivated"}}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/activate"))
+            .respond_with(activation_responder())
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/deactivate"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        sdk.activate("DEVICE-KEY").await.unwrap();
+        let err = sdk.deactivate().await.unwrap_err();
+        assert_eq!(err.status(), Some(status));
+        assert!(sdk.current_license().is_some());
+        sdk.stop_background_tasks();
+    }
 }
 
 /// Any other `not_found` (a host route, another resource) must not clear the
 /// local activation.
+#[tokio::test]
+async fn route_and_account_failures_preserve_the_activation() {
+    for (status, code, message) in [
+        (404, "license_not_found", "License not found."),
+        (404, "tenant_not_found", "Activation not found."),
+        (404, "not_found", "Activation not found"),
+        (410, "not_found", "Activation not found."),
+        (410, "gone", "Route retired"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/activate"))
+            .respond_with(activation_responder())
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/products/.*/licenses/deactivate"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "error": { "code": code, "message": message }
+            })))
+            .mount(&server)
+            .await;
+        let sdk = LicenseSeat::new(test_config(&server.uri()));
+        sdk.activate("DEVICE-KEY").await.unwrap();
+        assert!(sdk.deactivate().await.is_err());
+        assert!(sdk.current_license().is_some());
+        sdk.stop_background_tasks();
+    }
+}
+
 #[tokio::test]
 async fn test_scenario_deactivate_generic_not_found_keeps_activation() {
     let server = MockServer::start().await;

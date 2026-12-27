@@ -67,6 +67,10 @@ pub struct EntitlementRecordResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub below_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, serde_json::Value>>,
 }
 
@@ -75,6 +79,8 @@ impl From<licenseseat::Entitlement> for EntitlementRecordResponse {
         Self {
             key: entitlement.key,
             expires_at: entitlement.expires_at.map(|value| value.to_rfc3339()),
+            minimum_version: entitlement.minimum_version,
+            below_version: entitlement.below_version,
             metadata: entitlement.metadata,
         }
     }
@@ -787,6 +793,8 @@ pub struct AdminConfigResponse {
     pub telemetry_enabled: bool,
     pub debug: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub software_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_build: Option<String>,
@@ -927,6 +935,7 @@ fn build_admin_config_response(config: &licenseseat::Config) -> AdminConfigRespo
         max_clock_skew_seconds: config.max_clock_skew.as_secs(),
         telemetry_enabled: config.telemetry_enabled,
         debug: config.debug,
+        software_version: config.software_version.clone(),
         app_version: config.app_version.clone(),
         app_build: config.app_build.clone(),
     }
@@ -1598,6 +1607,7 @@ mod tests {
                 active_entitlements: vec![Entitlement {
                     key: "pro".into(),
                     expires_at: None,
+                    minimum_version: None,
                     below_version: None,
                     metadata: None,
                 }],
@@ -1619,6 +1629,30 @@ mod tests {
                 metadata: None,
             }),
             offline: false,
+        }
+    }
+
+    #[test]
+    fn online_entitlement_exports_optional_version_bounds_to_the_renderer() {
+        for (min, below) in [
+            (None, None),
+            (Some("2.0"), None),
+            (None, Some("4.1")),
+            (Some("2.0"), Some("4.1")),
+        ] {
+            let item = Entitlement {
+                key: "updates".into(),
+                expires_at: None,
+                minimum_version: min.map(String::from),
+                below_version: below.map(String::from),
+                metadata: None,
+            };
+            let value = serde_json::to_value(super::EntitlementRecordResponse::from(item))
+                .expect("online entitlement serializes");
+            assert_eq!(value.get("minimumVersion"), min.map(|v| json!(v)).as_ref());
+            assert_eq!(value.get("belowVersion"), below.map(|v| json!(v)).as_ref());
+            assert!(value.get("minimum_version").is_none());
+            assert!(value.get("below_version").is_none());
         }
     }
 
@@ -1762,6 +1796,36 @@ mod tests {
         assert!(state.plan_key.is_none());
         assert!(state.license_mode.is_none());
         assert!(!state.fingerprint.is_empty());
+    }
+
+    #[test]
+    fn renderer_identity_survives_relaunch_and_reset_but_not_erased_storage() {
+        let path = unique_storage_path("plugin-installation");
+        fs::create_dir(&path).expect("reserve isolated app data");
+        let mut config = Config::new("pk_test_123", "demo-product")
+            .with_storage_path(path.clone())
+            .with_debug(false);
+        let instantiate = |config: &Config| licenseseat::LicenseSeat::new(config.clone());
+        let original = map_state_response(&instantiate(&config)).fingerprint;
+        let relaunched = instantiate(&config);
+        assert_eq!(map_state_response(&relaunched).fingerprint, original);
+        relaunched.try_reset().expect("reset local SDK state");
+        drop(relaunched);
+        assert_eq!(
+            map_state_response(&instantiate(&config)).fingerprint,
+            original
+        );
+
+        fs::remove_dir_all(&path).expect("simulate uninstall removing app data");
+        let replacement = map_state_response(&instantiate(&config));
+        assert_ne!(replacement.fingerprint, original);
+        assert!(!replacement.is_activated);
+
+        config.device_identifier = Some(original.clone());
+        let explicit = map_state_response(&instantiate(&config));
+        assert_eq!(explicit.fingerprint, original);
+        assert!(!explicit.is_valid);
+        fs::remove_dir_all(path).expect("clean up isolated app data");
     }
 
     #[test]
@@ -2004,6 +2068,7 @@ mod tests {
             active_entitlements: vec![licenseseat::Entitlement {
                 key: "enterprise".into(),
                 expires_at: None,
+                minimum_version: None,
                 below_version: None,
                 metadata: None,
             }],

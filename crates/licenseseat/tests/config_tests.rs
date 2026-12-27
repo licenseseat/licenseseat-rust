@@ -286,7 +286,7 @@ fn test_config_debug_format() {
         signing_public_key: Some("large-public-key".into()),
         ..Default::default()
     };
-    let debug_str = format!("{:?}", config);
+    let debug_str = format!("{config:?}");
 
     // Debug output should contain key field names
     assert!(debug_str.contains("api_key"));
@@ -306,11 +306,11 @@ fn test_config_debug_format() {
 #[test]
 fn test_offline_fallback_mode_debug() {
     let mode = OfflineFallbackMode::Always;
-    let debug_str = format!("{:?}", mode);
+    let debug_str = format!("{mode:?}");
     assert!(debug_str.contains("Always"));
 
     let mode = OfflineFallbackMode::NetworkOnly;
-    let debug_str = format!("{:?}", mode);
+    let debug_str = format!("{mode:?}");
     assert!(debug_str.contains("NetworkOnly"));
 }
 

@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.6.5"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["LicenseSeat <hello@licenseseat.com>"]
@@ -19,7 +19,8 @@ categories = ["authentication", "api-bindings"]
 [workspace.dependencies]
 # Shared dependencies across crates
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Prevent consumer lockfiles from retaining pre-fix JSON parsers.
+serde_json = "1.0.157"
 thiserror = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 tracing = "0.1"
@@ -29,10 +30,7 @@ chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 # Crypto (for offline validation)
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 base64 = "0.22"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
-
-# Internal
-licenseseat = { path = "crates/licenseseat" }

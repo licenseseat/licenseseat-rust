@@ -306,8 +306,7 @@ async fn test_device_id_format() {
     // Either has a platform prefix or is a plain identifier
     assert!(
         has_valid_prefix || !device_id.is_empty(),
-        "Device ID should have a valid format: {}",
-        device_id
+        "Device ID should have a valid format: {device_id}"
     );
 }
 

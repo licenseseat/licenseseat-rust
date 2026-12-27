@@ -38,6 +38,9 @@ pub struct Entitlement {
     /// Expiration date (if applicable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
+    /// Inclusive software version floor on the updates entitlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
     /// Exclusive core-semver version ceiling (server-enforced on the
     /// `updates` entitlement since LicenseSeat API 2026-08-19): the license
     /// covers app versions strictly below this. `None` means unbounded, and
@@ -50,24 +53,22 @@ pub struct Entitlement {
 }
 
 impl Entitlement {
-    /// Whether this entitlement's version ceiling covers the given app
-    /// version — the client-side half of the server's version gate, for
-    /// apps that want to enforce locally as well (belt-and-suspenders when
-    /// the server was never told the app's version).
-    ///
-    /// No ceiling covers everything. The comparison matches the server's
-    /// rule exactly: **exclusive**, on **core** versions (`"3.0"` counts as
-    /// `3.0.0`; a prerelease OF the ceiling is not below it), failing
-    /// **open** on unparseable strings — local gating is a second line of
-    /// defense and must never brick an app; the server stays authoritative.
+    /// Check the optional inclusive floor and exclusive ceiling. Use numeric
+    /// core versions, ignoring prerelease and build suffixes. A missing or
+    /// unreadable bound is skipped. The server remains authoritative.
     pub fn covers_version(&self, version: &str) -> bool {
-        let Some(ceiling) = self.below_version.as_deref() else {
+        let Some(version) = core_components(version) else {
             return true;
         };
-        match (core_components(version), core_components(ceiling)) {
-            (Some(lhs), Some(rhs)) => lhs < rhs,
-            _ => true,
-        }
+        self.minimum_version
+            .as_deref()
+            .and_then(core_components)
+            .is_none_or(|minimum| version >= minimum)
+            && self
+                .below_version
+                .as_deref()
+                .and_then(core_components)
+                .is_none_or(|ceiling| version < ceiling)
     }
 }
 
@@ -124,12 +125,33 @@ pub struct LicenseResponse {
     pub product: Product,
 }
 
+// Rails serializes integer primary keys as JSON numbers. Other hosts
+// use opaque string IDs. Keep one exact string representation for local
+// comparisons and persistence, without accepting floats, zero or negatives.
+fn deserialize_activation_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ActivationId {
+        Text(String),
+        Number(std::num::NonZeroU64),
+    }
+
+    match ActivationId::deserialize(deserializer)? {
+        ActivationId::Text(text) => Ok(text),
+        ActivationId::Number(number) => Ok(number.to_string()),
+    }
+}
+
 /// Activation response from the API.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivationResponse {
     /// Object type (always "activation").
     pub object: String,
-    /// Activation ID (UUID/integer serialized as string).
+    /// String ID, including decimal text for servers with integer primary keys.
+    #[serde(deserialize_with = "deserialize_activation_id")]
     pub id: String,
     /// Canonical fingerprint used for activation.
     #[serde(alias = "fingerprint", alias = "device_fingerprint")]
@@ -160,6 +182,7 @@ pub struct DeactivationResponse {
     /// Object type (always "deactivation").
     pub object: String,
     /// The deactivated activation ID.
+    #[serde(deserialize_with = "deserialize_activation_id")]
     pub activation_id: String,
     /// When the license was deactivated.
     pub deactivated_at: DateTime<Utc>,
@@ -180,7 +203,8 @@ pub struct ActivationNested {
     /// Object type (optional on nested activation payloads).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub object: String,
-    /// Activation ID (UUID/integer serialized as string).
+    /// String ID, including decimal text for servers with integer primary keys.
+    #[serde(deserialize_with = "deserialize_activation_id")]
     pub id: String,
     /// Canonical fingerprint.
     #[serde(alias = "fingerprint", alias = "device_fingerprint")]

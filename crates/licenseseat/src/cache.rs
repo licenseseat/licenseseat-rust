@@ -526,6 +526,27 @@ impl LicenseCache {
         self.get_strict("license")
     }
 
+    /// Startup discards positive unsigned responses but preserves denials. Read
+    /// and sanitize under the same cross-process lock as validation commits.
+    pub(crate) fn prepare_startup_license(&self) -> Result<Option<License>> {
+        let _guard = self.lock_io()?;
+        let Some(mut license) = self.get_unlocked_strict::<License>("license")? else {
+            return Ok(None);
+        };
+        let had_trusted_license = license.trusted_license.take().is_some();
+        let had_success = license
+            .validation
+            .as_ref()
+            .is_some_and(|result| result.valid);
+        if had_success {
+            license.validation = None;
+        }
+        if had_success || had_trusted_license {
+            self.set_unlocked("license", &license)?;
+        }
+        Ok(Some(license))
+    }
+
     /// Return whether the exact cached activation is still current.
     #[cfg(feature = "offline")]
     pub fn matches_identity(&self, expected: &LicenseIdentity) -> bool {
@@ -554,7 +575,6 @@ impl LicenseCache {
             // concurrent instance cannot overwrite a denial committed after its
             // own pre-check.
             if result.offline
-                && result.valid
                 && license.validation.as_ref().is_some_and(|validation| {
                     !validation.valid
                         && crate::client::is_authoritative_denial_code(validation.code.as_deref())
@@ -571,7 +591,17 @@ impl LicenseCache {
             if !result.offline {
                 license.last_validated = observed_at;
             }
-            self.set_unlocked("license", &license)?;
+            if let Err(error) = self.set_unlocked("license", &license) {
+                #[cfg(unix)]
+                if !result.valid && !result.offline {
+                    if let Some(path) = self.path("license") {
+                        // Report the original storage error even if we can
+                        // preserve the denial in the existing private file.
+                        let _ = persist_denial_in_existing_record(&path, &license);
+                    }
+                }
+                return Err(error);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -907,6 +937,77 @@ fn existing_real_directory(path: &Path) -> Result<bool> {
     }
 }
 
+/// When an immutable directory prevents the usual atomic rename, the existing
+/// private license record may still be writable. Under the cache transaction
+/// lock, only a denial may take this path. A partial write cannot grant access:
+/// initialization reads the record strictly and discards positive decisions.
+#[cfg(unix)]
+fn persist_denial_in_existing_record(path: &Path, denied: &License) -> Result<()> {
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+
+    let unsafe_record = || Error::Cache("cannot safely persist a denial in this record".into());
+    let io = |error: std::io::Error| Error::Cache(error.to_string());
+    if !denied
+        .validation
+        .as_ref()
+        .is_some_and(|v| !v.valid && !v.offline)
+    {
+        return Err(unsafe_record());
+    }
+    let directory =
+        std::fs::symlink_metadata(path.parent().ok_or_else(unsafe_record)?).map_err(io)?;
+    let before = std::fs::symlink_metadata(path).map_err(io)?;
+    if !directory.is_dir()
+        || !before.is_file()
+        || before.uid() != directory.uid()
+        || before.nlink() != 1
+        || before.mode() & 0o077 != 0
+    {
+        return Err(unsafe_record());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io)?;
+    let opened = file.metadata().map_err(io)?;
+    if !opened.is_file()
+        || opened.dev() != before.dev()
+        || opened.ino() != before.ino()
+        || opened.nlink() != 1
+        || opened.mode() & 0o077 != 0
+        || opened.len() > MAX_CACHE_FILE_BYTES
+    {
+        return Err(unsafe_record());
+    }
+
+    let mut previous = Vec::new();
+    (&file)
+        .take(MAX_CACHE_FILE_BYTES + 1)
+        .read_to_end(&mut previous)
+        .map_err(io)?;
+    if previous.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return Err(unsafe_record());
+    }
+    let original =
+        crate::strict_json::from_slice::<License>(&previous).map_err(|_| unsafe_record())?;
+    if original.identity() != denied.identity() {
+        return Err(unsafe_record());
+    }
+
+    let mut bytes = serde_json::to_vec_pretty(denied)?;
+    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return Err(unsafe_record());
+    }
+    // Pad rather than truncating before the write. Never create or follow a
+    // file here, and never replace the normal atomic path for positive state.
+    bytes.resize(bytes.len().max(previous.len()), b' ');
+    file.write_all_at(&bytes, 0)
+        .and_then(|_| file.sync_all())
+        .map_err(io)
+}
+
 fn read_cache_value<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if metadata_is_link_or_reparse_point(&metadata)
@@ -1047,20 +1148,18 @@ fn open_private_lock_file(path: &Path) -> Result<std::fs::File> {
 }
 
 fn metadata_is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
+    let symlink = metadata.file_type().is_symlink();
 
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        symlink || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
     #[cfg(not(windows))]
-    false
+    symlink
 }
 
 fn safe_prefix(prefix: &str) -> String {
@@ -1147,6 +1246,13 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(unix)]
 fn restrict_directory_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    // Reapplying an already-correct mode can fail on immutable directories,
+    // even when an existing file and the cache lock are still writable.
+    if std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o7777 == 0o700)
+    {
+        return Ok(());
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
         .map_err(|error| Error::Cache(error.to_string()))
 }
@@ -1224,6 +1330,49 @@ mod tests {
         license
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn denial_fallback_only_writes_a_matching_private_single_link_record() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LicenseCache::new("durable_", Some(dir.path().into()));
+        let mut license = sample_trusted_license("KEY", "device", "activation");
+        cache.set_license(&license).unwrap();
+        let path = cache.path("license").unwrap();
+        assert!(persist_denial_in_existing_record(&path, &license).is_err());
+        license.validation = Some(ValidationResult {
+            object: "validation_result".into(),
+            valid: false,
+            code: Some("not_entitled".into()),
+            message: None,
+            warnings: None,
+            license: license.trusted_license.take().unwrap(),
+            activation: None,
+            offline: false,
+        });
+
+        let other = dir.path().join("other.json");
+        symlink(&path, &other).unwrap();
+        assert!(persist_denial_in_existing_record(&other, &license).is_err());
+        std::fs::remove_file(&other).unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(persist_denial_in_existing_record(&path, &license).is_err());
+        std::fs::remove_file(&other).unwrap();
+        let mut different = license.clone();
+        different.activation_id = "other".into();
+        assert!(persist_denial_in_existing_record(&path, &different).is_err());
+        assert!(cache.get_license().unwrap().validation.is_none());
+
+        persist_denial_in_existing_record(&path, &license).unwrap();
+        let next = LicenseCache::new("durable_", Some(dir.path().into()));
+        let restored = next.prepare_startup_license().unwrap().unwrap();
+        assert_eq!(
+            restored.validation.unwrap().code.as_deref(),
+            Some("not_entitled")
+        );
+        assert!(restored.trusted_license.is_none());
+    }
+
     /// Codex #20 finding 4: another instance that passed its own denial check
     /// before this denial was committed must not overwrite it with an offline
     /// grant. The precedence is enforced inside the cache transaction.
@@ -1257,6 +1406,15 @@ mod tests {
                 .update_validation(&identity, &result(true, None, true), now)
                 .expect("offline write")
         );
+        assert!(
+            !cache
+                .update_validation(
+                    &identity,
+                    &result(false, Some("offline_token_missing"), true),
+                    now
+                )
+                .expect("offline failure write")
+        );
         let stored = cache
             .get_license()
             .expect("license")
@@ -1265,7 +1423,14 @@ mod tests {
         assert!(!stored.valid);
         assert_eq!(stored.code.as_deref(), Some("NOT_ENTITLED"));
 
-        // An offline *denial* and an online success still apply.
+        let startup = cache.prepare_startup_license().unwrap().unwrap();
+        assert_eq!(
+            startup.validation.unwrap().code.as_deref(),
+            Some("NOT_ENTITLED")
+        );
+        assert!(startup.trusted_license.is_none());
+
+        // Only a subsequent positive online decision restores authority.
         assert!(
             cache
                 .update_validation(&identity, &result(true, None, false), now)

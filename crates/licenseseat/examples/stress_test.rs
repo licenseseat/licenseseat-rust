@@ -144,7 +144,7 @@ impl TestRunner {
         }
 
         println!("\n----------------------------------------");
-        println!("Total: {} passed, {} failed", passed, failed);
+        println!("Total: {passed} passed, {failed} failed");
         println!("Time:  {:.2}s", total_time.as_secs_f64());
         println!("========================================\n");
     }
@@ -217,14 +217,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        println!("\n--- Scenario {}: {} ---", num, name);
+        println!("\n--- Scenario {num}: {name} ---");
         let start = Instant::now();
         let result = scenario_fn(ctx.clone()).await;
-        runner.record(
-            &format!("Scenario {}: {}", num, name),
-            result,
-            start.elapsed(),
-        );
+        runner.record(&format!("Scenario {num}: {name}"), result, start.elapsed());
     }
 
     runner.summary();
@@ -249,7 +245,7 @@ async fn scenario_1_activation_telemetry(ctx: TestContext) -> ScenarioResult {
             ScenarioResult::Pass
         }
         Err(e) => {
-            println!("  Activation error: {}", e);
+            println!("  Activation error: {e}");
             ScenarioResult::Fail
         }
     }
@@ -264,7 +260,7 @@ async fn scenario_2_validation_telemetry(ctx: TestContext) -> ScenarioResult {
     // First activate
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -287,7 +283,7 @@ async fn scenario_2_validation_telemetry(ctx: TestContext) -> ScenarioResult {
             }
         }
         Err(e) => {
-            println!("  Validation error: {}", e);
+            println!("  Validation error: {e}");
             let _ = sdk.deactivate().await;
             ScenarioResult::Fail
         }
@@ -303,7 +299,7 @@ async fn scenario_3_heartbeat_patterns(ctx: TestContext) -> ScenarioResult {
     // Activate first
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -312,7 +308,7 @@ async fn scenario_3_heartbeat_patterns(ctx: TestContext) -> ScenarioResult {
     // Single heartbeat
     println!("  Single heartbeat...");
     if let Err(e) = sdk.heartbeat().await {
-        println!("    Failed: {}", e);
+        println!("    Failed: {e}");
         success = false;
     } else {
         println!("    OK");
@@ -325,11 +321,11 @@ async fn scenario_3_heartbeat_patterns(ctx: TestContext) -> ScenarioResult {
         if sdk.heartbeat().await.is_err() {
             rapid_failures += 1;
         }
-        print!("    {}/5 ", i);
+        print!("    {i}/5 ");
     }
     println!();
     if rapid_failures > 0 {
-        println!("    {} failures", rapid_failures);
+        println!("    {rapid_failures} failures");
         // Allow some failures in rapid mode (rate limiting)
         if rapid_failures > 3 {
             success = false;
@@ -344,10 +340,10 @@ async fn scenario_3_heartbeat_patterns(ctx: TestContext) -> ScenarioResult {
     for i in 1..=3 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if let Err(e) = sdk.heartbeat().await {
-            println!("    {}/3 FAILED: {}", i, e);
+            println!("    {i}/3 FAILED: {e}");
             spaced_failures += 1;
         } else {
-            println!("    {}/3 OK", i);
+            println!("    {i}/3 OK");
         }
     }
     if spaced_failures > 0 {
@@ -377,7 +373,7 @@ async fn scenario_4_enriched_telemetry(ctx: TestContext) -> ScenarioResult {
             ScenarioResult::Pass
         }
         Err(e) => {
-            println!("  Activation error: {}", e);
+            println!("  Activation error: {e}");
             ScenarioResult::Fail
         }
     }
@@ -397,7 +393,7 @@ async fn scenario_5_telemetry_disabled(ctx: TestContext) -> ScenarioResult {
             ScenarioResult::Pass
         }
         Err(e) => {
-            println!("  Activation error: {}", e);
+            println!("  Activation error: {e}");
             ScenarioResult::Fail
         }
     }
@@ -411,7 +407,7 @@ async fn scenario_6_entitlement_checking(ctx: TestContext) -> ScenarioResult {
 
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -419,7 +415,7 @@ async fn scenario_6_entitlement_checking(ctx: TestContext) -> ScenarioResult {
     let validation = match sdk.validate().await {
         Ok(v) => v,
         Err(e) => {
-            println!("  Validation failed: {}", e);
+            println!("  Validation failed: {e}");
             let _ = sdk.deactivate().await;
             return ScenarioResult::Fail;
         }
@@ -466,11 +462,8 @@ async fn scenario_6_entitlement_checking(ctx: TestContext) -> ScenarioResult {
     println!("  Test 4: has_entitlement convenience method...");
     let has_pro = sdk.has_entitlement("pro-features");
     let has_fake = sdk.has_entitlement("fake-feature");
-    println!("    has_entitlement(pro-features): {}", has_pro);
-    println!(
-        "    has_entitlement(fake-feature): {} (expected: false)",
-        has_fake
-    );
+    println!("    has_entitlement(pro-features): {has_pro}");
+    println!("    has_entitlement(fake-feature): {has_fake} (expected: false)");
     if has_fake {
         println!("    FAIL: Should not have fake-feature");
         success = false;
@@ -516,7 +509,7 @@ async fn scenario_7_entitlement_edge_cases(ctx: TestContext) -> ScenarioResult {
     // Activate
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -533,7 +526,7 @@ async fn scenario_7_entitlement_edge_cases(ctx: TestContext) -> ScenarioResult {
     // Validate
     println!("  Validating...");
     if let Err(e) = sdk.validate().await {
-        println!("  Validation failed: {}", e);
+        println!("  Validation failed: {e}");
         let _ = sdk.deactivate().await;
         return ScenarioResult::Fail;
     }
@@ -572,7 +565,7 @@ async fn scenario_7_entitlement_edge_cases(ctx: TestContext) -> ScenarioResult {
             );
         }
     }
-    println!("    All returned NotFound: {}", all_not_found);
+    println!("    All returned NotFound: {all_not_found}");
 
     let _ = sdk.deactivate().await;
     ScenarioResult::Pass
@@ -588,17 +581,17 @@ async fn scenario_8_license_status(ctx: TestContext) -> ScenarioResult {
     println!("  Status before activation...");
     match sdk.status() {
         LicenseStatus::Inactive { message } => {
-            println!("    Status: Inactive - {}", message);
+            println!("    Status: Inactive - {message}");
         }
         status => {
-            println!("    Unexpected status: {:?}", status);
+            println!("    Unexpected status: {status:?}");
         }
     }
 
     // Activate
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -606,17 +599,17 @@ async fn scenario_8_license_status(ctx: TestContext) -> ScenarioResult {
     println!("  Status after activation (before validation)...");
     match sdk.status() {
         LicenseStatus::Pending { message } => {
-            println!("    Status: Pending - {}", message);
+            println!("    Status: Pending - {message}");
         }
         status => {
-            println!("    Status: {:?}", status);
+            println!("    Status: {status:?}");
         }
     }
 
     // Validate
     println!("  Validating...");
     if let Err(e) = sdk.validate().await {
-        println!("  Validation failed: {}", e);
+        println!("  Validation failed: {e}");
         let _ = sdk.deactivate().await;
         return ScenarioResult::Fail;
     }
@@ -631,7 +624,7 @@ async fn scenario_8_license_status(ctx: TestContext) -> ScenarioResult {
             println!("    Entitlements: {}", details.entitlements.len());
         }
         status => {
-            println!("    Unexpected status: {:?}", status);
+            println!("    Unexpected status: {status:?}");
         }
     }
 
@@ -647,13 +640,13 @@ async fn scenario_9_concurrent_stress(ctx: TestContext) -> ScenarioResult {
 
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
     // First validation to populate cache
     if let Err(e) = sdk.validate().await {
-        println!("  Initial validation failed: {}", e);
+        println!("  Initial validation failed: {e}");
         let _ = sdk.deactivate().await;
         return ScenarioResult::Fail;
     }
@@ -692,7 +685,7 @@ async fn scenario_9_concurrent_stress(ctx: TestContext) -> ScenarioResult {
         }
     }
 
-    println!("  Results: {} success, {} failed", successes, failures);
+    println!("  Results: {successes} success, {failures} failed");
     println!("  Avg time: {:.2}ms", total_time.as_millis() as f64 / 10.0);
 
     let _ = sdk.deactivate().await;
@@ -727,7 +720,7 @@ async fn scenario_10_event_subscription(ctx: TestContext) -> ScenarioResult {
                 EventKind::HeartbeatSuccess => println!("    -> HeartbeatSuccess"),
                 EventKind::DeactivationStart => println!("    -> DeactivationStart"),
                 EventKind::DeactivationSuccess => println!("    -> DeactivationSuccess"),
-                kind => println!("    -> {:?}", kind),
+                kind => println!("    -> {kind:?}"),
             }
         }
     });
@@ -737,7 +730,7 @@ async fn scenario_10_event_subscription(ctx: TestContext) -> ScenarioResult {
     // Activate
     println!("  Activating...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("  Activation failed: {}", e);
+        println!("  Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -763,7 +756,7 @@ async fn scenario_10_event_subscription(ctx: TestContext) -> ScenarioResult {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let count = event_count.load(Ordering::SeqCst);
-    println!("  Total events received: {}", count);
+    println!("  Total events received: {count}");
 
     // We should have received at least activation, validation, heartbeat, deactivation events
     if count >= 4 {
@@ -869,7 +862,7 @@ async fn scenario_11_offline_validation(ctx: TestContext) -> ScenarioResult {
     // Activate and validate to ensure SDK works with offline config
     println!("  Activating with offline-enabled config...");
     if let Err(e) = sdk.activate(&ctx.license_key).await {
-        println!("    Activation failed: {}", e);
+        println!("    Activation failed: {e}");
         return ScenarioResult::Fail;
     }
 
@@ -879,7 +872,7 @@ async fn scenario_11_offline_validation(ctx: TestContext) -> ScenarioResult {
             println!("    Validation: valid={}", result.valid);
         }
         Err(e) => {
-            println!("    Validation failed: {}", e);
+            println!("    Validation failed: {e}");
         }
     }
 
@@ -917,7 +910,7 @@ async fn scenario_12_full_lifecycle(ctx: TestContext) -> ScenarioResult {
             println!("    OK - Device: {}", license.device_id);
         }
         Err(e) => {
-            println!("    Failed: {}", e);
+            println!("    Failed: {e}");
             return ScenarioResult::Fail;
         }
     }
@@ -937,7 +930,7 @@ async fn scenario_12_full_lifecycle(ctx: TestContext) -> ScenarioResult {
             );
         }
         Err(e) => {
-            println!("    Failed: {}", e);
+            println!("    Failed: {e}");
             let _ = sdk.deactivate().await;
             return ScenarioResult::Fail;
         }
@@ -950,7 +943,7 @@ async fn scenario_12_full_lifecycle(ctx: TestContext) -> ScenarioResult {
             println!("    OK (received_at: {})", response.received_at);
         }
         Err(e) => {
-            println!("    Failed: {}", e);
+            println!("    Failed: {e}");
             let _ = sdk.deactivate().await;
             return ScenarioResult::Fail;
         }
@@ -974,7 +967,7 @@ async fn scenario_12_full_lifecycle(ctx: TestContext) -> ScenarioResult {
             println!("    OK");
         }
         Err(e) => {
-            println!("    Failed: {}", e);
+            println!("    Failed: {e}");
             return ScenarioResult::Fail;
         }
     }
@@ -984,7 +977,7 @@ async fn scenario_12_full_lifecycle(ctx: TestContext) -> ScenarioResult {
     let captured_events = events.lock().unwrap();
     println!("  Events captured: {}", captured_events.len());
     for event in captured_events.iter().take(8) {
-        println!("    - {}", event);
+        println!("    - {event}");
     }
     if captured_events.len() > 8 {
         println!("    ... and {} more", captured_events.len() - 8);

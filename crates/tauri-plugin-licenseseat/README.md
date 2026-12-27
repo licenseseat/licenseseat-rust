@@ -16,9 +16,11 @@ An `sk_*` secret key is rejected during plugin setup. Secret keys must remain on
 
 ## Install and register
 
+These commands target the 0.7 plugin and guest in this workspace. Check that both versions have been published before using them. The standalone Rust core is released separately.
+
 ```bash
-cargo add tauri-plugin-licenseseat
-npm add @licenseseat/tauri-plugin
+cargo add tauri-plugin-licenseseat@0.7.0
+npm add @licenseseat/tauri-plugin@0.7.0
 ```
 
 ```rust,ignore
@@ -82,6 +84,7 @@ All durations are seconds.
 | `telemetryEnabled` | `true` | OS/SDK/app/coarse-capacity/locale fields |
 | `debug` | `false` | Sensitive fields stay redacted |
 | `emitFrontendEvents` | `true` | Set `false` for a native-facade integration; native Rust subscribers are unaffected |
+| `softwareVersion` | omitted | Explicit license version, also sent when telemetry is off |
 | `appVersion` | Tauri package version | Telemetry |
 | `appBuild` | none | Telemetry |
 
@@ -202,6 +205,11 @@ const detail = await checkEntitlement('cloud-sync');
 Activation immediately establishes a trusted online grant. `activateAndGetState` performs no additional validation request — the activation response already contains the validated grant — and simply returns one `getState()` snapshot read after the activation succeeds.
 
 Use `hasEntitlement`, `checkEntitlement`, `getEntitlements`, or the entitlement fields in `getState`. Do not gate from `getLicense` or raw `validation.license.activeEntitlements`; diagnostic data can exist while the process is pending/untrusted.
+
+The online `updates` entitlement can include `minimumVersion` (inclusive)
+and `belowVersion` (exclusive) in renderer responses. Either may be absent.
+Configure `softwareVersion` at startup so the server can decide coverage
+even with telemetry off. Continue gating access on the trusted SDK status.
 
 Paid native operations should repeat the entitlement check inside Rust. Hiding a button in JavaScript is not a security boundary.
 
