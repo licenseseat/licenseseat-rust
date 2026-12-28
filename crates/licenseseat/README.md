@@ -4,9 +4,13 @@ Async Rust SDK for LicenseSeat. It supports online license lifecycle operations,
 
 ## Install
 
+Use the [0.7.0 core release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.0)
+from GitHub. Commit the generated `Cargo.lock` so later builds resolve the
+same revision. Registry versions and the Tauri packages ship separately.
+
 ```toml
 [dependencies]
-licenseseat = "0.7.0"
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0" }
 ```
 
 Default features are `rustls` and `offline`. Rust 1.85 or newer is required.
@@ -14,7 +18,7 @@ Default features are `rustls` and `offline`. Rust 1.85 or newer is required.
 ```toml
 # To switch to system TLS, replace the licenseseat entry above.
 [dependencies]
-licenseseat = { version = "0.7.0", default-features = false, features = ["native-tls", "offline"] }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 Remote endpoints require HTTPS and a TLS feature. A build with neither `rustls` nor `native-tls` is useful only for loopback HTTP tests. Plain HTTP and disabled certificate validation are rejected for non-loopback hosts.
@@ -25,15 +29,13 @@ Remote endpoints require HTTPS and a TLS feature. A build with neither `rustls` 
 use licenseseat::{Config, LicenseSeat, OfflineFallbackMode};
 use std::time::Duration;
 
-fn build_sdk() -> licenseseat::Result<LicenseSeat> {
+pub fn build_sdk() -> licenseseat::Result<LicenseSeat> {
     LicenseSeat::try_new(Config {
         api_key: "pk_live_your_publishable_key".into(),
         product_slug: "your-product".into(),
         offline_fallback_mode: OfflineFallbackMode::NetworkOnly,
         auto_validate_interval: Duration::from_secs(60 * 60),
         heartbeat_interval: Duration::from_secs(5 * 60),
-        signing_public_key: Some("BASE64_ED25519_PUBLIC_KEY".into()),
-        signing_key_id: Some("production-key-v1".into()),
         ..Default::default()
     })
 }
@@ -44,36 +46,29 @@ Use a publishable `pk_*` key in a desktop/client binary. Never embed an `sk_*` s
 ## Recommended lifecycle
 
 ```rust,no_run
-# use licenseseat::{Config, LicenseSeat};
-# async fn example() -> licenseseat::Result<()> {
-let sdk = LicenseSeat::try_new(Config::new("pk_live_xxx", "your-product"))?;
+use licenseseat::LicenseSeat;
 
-let restore = sdk.restore_license().await;
-if !restore.restored {
-    sdk.activate("CUSTOMER-LICENSE-KEY").await?;
+pub async fn restore_cloud_sync(sdk: &LicenseSeat) -> bool {
+    let restored = sdk.restore_license().await;
+    restored.restored && sdk.has_entitlement("cloud-sync")
+}
+```
+
+Keep one client for the application. Bind these functions to separate,
+explicit actions in your interface. An unsuccessful restore never calls
+either one. Ordinary application shutdown should preserve the installation.
+
+```rust,no_run
+use licenseseat::LicenseSeat;
+
+pub async fn submit_key(sdk: &LicenseSeat, key: &str) -> licenseseat::Result<bool> {
+    sdk.activate(key).await?;
+    Ok(sdk.has_entitlement("cloud-sync"))
 }
 
-match sdk.status() {
-    licenseseat::LicenseStatus::Active { .. }
-    | licenseseat::LicenseStatus::OfflineValid { .. } => {
-        // The current process has established a trusted grant.
-    }
-    _ => {
-        // Show activation/recovery UI and keep paid behavior disabled.
-    }
+pub async fn release_device(sdk: &LicenseSeat) -> licenseseat::Result<()> {
+    sdk.deactivate().await
 }
-
-if sdk.has_entitlement("cloud-sync") {
-    // Gate both UI and the value-producing operation.
-}
-
-// Send when appropriate for the product's seat semantics.
-sdk.heartbeat().await?;
-
-// Explicit sign-out/device release:
-sdk.deactivate().await?;
-# Ok(())
-# }
 ```
 
 Activation itself is an authoritative online grant and becomes `Active` immediately. Validation and heartbeat refresh the trusted license metadata. For a seat already removed on the server, `deactivate()` accepts HTTP 404 with `error.code` set to `activation_not_found`. Older servers use HTTP 404 with `error.code` set to `not_found` and the exact `error.message` `Activation not found.`. Other generic or uncoded 404s preserve the local activation.
@@ -134,27 +129,44 @@ Initialization fails if durable storage cannot be used or existing license state
 Enable the `offline` feature (included by default). Machine files are preferred over legacy offline tokens.
 
 ```rust,no_run
-# use licenseseat::{Config, LicenseSeat};
-# async fn example() -> licenseseat::Result<()> {
-let sdk = LicenseSeat::try_new(Config {
-    api_key: "pk_live_xxx".into(),
-    product_slug: "your-product".into(),
-    signing_public_key: Some("BASE64_ED25519_PUBLIC_KEY".into()),
-    signing_key_id: Some("production-key-v1".into()),
-    max_offline_days: 7,
-    ..Default::default()
-})?;
+use licenseseat::{Config, LicenseSeat};
 
-sdk.activate("CUSTOMER-LICENSE-KEY").await?;
-# Ok(())
-# }
+pub fn build_for_offline(public_key: &str, key_id: &str) -> licenseseat::Result<LicenseSeat> {
+    LicenseSeat::try_new(Config {
+        api_key: "pk_live_your_publishable_key".into(),
+        product_slug: "your-product".into(),
+        signing_public_key: Some(public_key.into()),
+        signing_key_id: Some(key_id.into()),
+        max_offline_days: 7,
+        ..Default::default()
+    })
+}
 ```
 
-A successful activation already starts one one-shot offline-asset sync. Do not
-normally call `sync_offline_assets()` immediately afterward: that starts a
-second, serialized checkout. Use the method later when an explicit refresh or
+Supply the signing key pair from your trusted application configuration.
+Use this client with the same restore and submit functions above. A successful
+activation starts one offline sync. Calling `sync_offline_assets()` immediately
+afterward would start a second, serialized checkout. Use the method later when an explicit refresh or
 retry is intentional. If the application needs to observe initial readiness,
 subscribe to the machine-file/offline-asset events before activation.
+
+Use only a disposable test product and license for the
+[offline restoration example](examples/offline_restore.rs). Set the variables
+listed in its source, then run
+`cargo run -p licenseseat --example offline_restore -- --activate-test-license`
+from a checkout containing this example. Each run creates a fresh temporary
+installation and can consume one seat. Removing the temporary directory
+does not release that seat.
+
+The example waits for `OfflineAssetsRefreshed` before it closes the
+online client. Restoring a
+cached activation with `restore_license()` starts periodic refresh after a
+successful online validation. The first check counts time since issuance,
+including time the app was closed. It runs when the grant is one-third
+through its lifetime, after 24 hours, or at the configured interval,
+whichever comes first. The lifetime includes any shorter `max_offline_days`
+limit. An overdue check runs immediately. Setting the interval to zero
+disables this periodic work.
 
 Automatic refresh uses the plan's default lifetime for machine files and
 any enabled legacy fallback. A direct `checkout_machine_file` or

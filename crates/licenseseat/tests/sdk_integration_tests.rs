@@ -3,6 +3,10 @@
 //! These tests use wiremock to mock HTTP responses and verify the full
 //! SDK flow from activation through validation and deactivation.
 
+#[cfg(feature = "offline")]
+#[path = "../examples/support/offline_setup.rs"]
+mod offline_setup;
+
 use chrono::Utc;
 use licenseseat::{
     ClientStatus, Config, EntitlementReason, LicenseSeat, LicenseStatus, OfflineFallbackMode,
@@ -2829,7 +2833,6 @@ async fn test_verify_machine_file_and_restore_offline() {
 #[cfg(feature = "offline")]
 #[tokio::test]
 async fn activation_sync_retries_without_periodic_workers_and_restores_offline() {
-    use licenseseat::EventKind;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
@@ -2868,17 +2871,15 @@ async fn activation_sync_retries_without_periodic_workers_and_restores_offline()
     config.offline_token_refresh_interval = Duration::ZERO;
     config.max_retries = 0;
     let sdk = LicenseSeat::try_new(config.clone()).unwrap();
-    let mut events = sdk.subscribe();
-    sdk.activate(license_key).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if events.recv().await.unwrap().kind == EventKind::OfflineAssetsRefreshed {
-                break;
-            }
-        }
-    })
+    // Exercise the example's actual startup path. The automatic sync retries
+    // the first 503. An extra manual checkout would fail or add a third request.
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        offline_setup::activate_and_wait(&sdk, license_key),
+    )
     .await
-    .expect("activation-time retry did not download the artifact");
+    .expect("activation-time retry did not download the artifact")
+    .unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert!(sdk.current_machine_file().is_some());
     drop(sdk);

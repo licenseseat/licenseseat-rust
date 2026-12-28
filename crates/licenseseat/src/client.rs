@@ -6199,25 +6199,34 @@ mod runtime_state_tests {
     #[test]
     fn concurrent_observers_announce_transitions_in_claim_order() {
         let sdk = sdk();
-        let mut reordered = Vec::new();
-        for iteration in 0..1_500 {
-            let base = Utc::now() + chrono::Duration::milliseconds(2);
+        for _ in 0..1_500 {
+            let base = Utc::now() + chrono::Duration::days(1);
             let expiries: Vec<_> = (0..4)
                 .map(|step| base + chrono::Duration::microseconds(150 * step))
                 .collect();
-            let end = *expiries.last().unwrap() + chrono::Duration::milliseconds(1);
             let mut events = sdk.subscribe();
             sdk.set_runtime_license_state(
                 license_with_entitlements(&expiries),
                 TrustedLicenseSource::OnlineResponse,
             );
+            let ready = std::sync::Barrier::new(8);
             std::thread::scope(|scope| {
                 for _ in 0..8 {
                     scope.spawn(|| {
-                        while Utc::now() < end {
+                        ready.wait();
+                        for _ in &expiries {
+                            // Advance only to the next unclaimed deadline. Even
+                            // a delayed worker cannot skip a transition.
+                            {
+                                let mut runtime = sdk.inner.runtime_license_state.lock().unwrap();
+                                let state = runtime.as_mut().unwrap();
+                                let Some(deadline) = state.next_entitlement_transition_at else {
+                                    break;
+                                };
+                                state.last_effective = deadline;
+                            }
                             let _ = sdk.runtime_license_state();
                         }
-                        let _ = sdk.runtime_license_state();
                     });
                 }
             });
@@ -6230,14 +6239,8 @@ mod runtime_state_tests {
                     announced.push(validation.license.active_entitlements.len());
                 }
             }
-            if announced.windows(2).any(|pair| pair[1] > pair[0]) {
-                reordered.push((iteration, announced));
-            }
+            assert_eq!(announced, [3, 2, 1, 0]);
         }
-        assert!(
-            reordered.is_empty(),
-            "transitions announced out of order: {reordered:?}"
-        );
     }
 }
 

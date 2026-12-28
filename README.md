@@ -23,9 +23,19 @@ is server authority and must never ship in an application.
 
 ### Rust
 
+Use the [0.7.0 core release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.0)
+from GitHub. Commit the generated `Cargo.lock` so later builds resolve the
+same revision. Registry versions and the Tauri packages ship separately.
+
+Use the first example in a fresh Rust application. Replace the product slug,
+publishable key and entitlement. For a first activation, supply
+`LICENSESEAT_LICENSE_KEY` through the local environment and run
+`cargo run -- --activate` once. On later launches, use `cargo run`.
+In a desktop app, get the key from the activation form instead.
+
 ```toml
 [dependencies]
-licenseseat = "0.7.0"
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -33,16 +43,33 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 use licenseseat::{Config, LicenseSeat};
 
 #[tokio::main]
-async fn main() -> licenseseat::Result<()> {
+async fn main() -> Result<(), &'static str> {
+    run().await.map_err(|_| "Could not confirm the license.")
+}
+
+async fn run() -> licenseseat::Result<()> {
     let sdk = LicenseSeat::try_new(Config::new(
         "pk_live_your_publishable_key",
         "your-product",
     ))?;
 
-    // At startup, restore persisted state before gating paid features.
+    // Check before restoring. A refusal can remove the saved activation.
+    let had_saved_license = sdk.current_license().is_some();
     let restored = sdk.restore_license().await;
     if !restored.restored {
-        sdk.activate("CUSTOMER-LICENSE-KEY").await?;
+        if had_saved_license || restored.error.is_some() || restored.validation.is_some() {
+            eprintln!("Check your existing license before continuing.");
+            return Ok(());
+        }
+        if !std::env::args_os().skip(1).any(|arg| arg == "--activate") {
+            eprintln!("This installation needs activation.");
+            return Ok(());
+        }
+        let Ok(key) = std::env::var("LICENSESEAT_LICENSE_KEY") else {
+            eprintln!("Supply a license key for activation.");
+            return Ok(());
+        };
+        sdk.activate(&key).await?;
     }
 
     // These helpers fail closed unless this process has established trust.
@@ -58,40 +85,47 @@ Use `LicenseSeat::try_new` in production so invalid configuration or unavailable
 
 ### Tauri 2
 
-Check the published plugin and guest versions before installing both halves.
-The examples here describe the source in this workspace. A core crate
-release alone does not publish the Tauri packages.
+The published plugin and frontend pair use the 0.6 series. From the
+application root, install both halves and commit both lockfiles.
 
 ```bash
-cargo add tauri-plugin-licenseseat
-npm add @licenseseat/tauri-plugin
+(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.6.5)
+npm install --save-exact @licenseseat/tauri-plugin@0.6.0
 ```
 
-Register the plugin:
+The [plugin guide](crates/tauri-plugin-licenseseat) covers the separate
+0.7 workspace build. Installing a newer standalone core does not upgrade
+the plugin.
+
+Register the plugin on the existing builder in `src-tauri/src/main.rs`.
 
 ```rust,ignore
-tauri::Builder::default()
-    .plugin(tauri_plugin_licenseseat::init())
-    .run(tauri::generate_context!())
-    .expect("failed to run Tauri application");
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_licenseseat::init())
+        .run(tauri::generate_context!())
+        .expect("failed to run Tauri application");
+}
 ```
 
-Compile production trust configuration into `tauri.conf.json`:
+Merge this online configuration into `src-tauri/tauri.conf.json`. Replace
+the publishable key and product slug. For offline startup, add the real
+`signingPublicKey` and `signingKeyId` from your trusted release configuration.
 
 ```json
 {
   "plugins": {
     "licenseseat": {
       "apiKey": "pk_live_your_publishable_key",
-      "productSlug": "your-product",
-      "signingPublicKey": "BASE64_ED25519_PUBLIC_KEY",
-      "signingKeyId": "production-key-v1"
+      "productSlug": "your-product"
     }
   }
 }
 ```
 
-Grant only the commands that the renderer needs. The default set covers ordinary lifecycle, status, and entitlement operations:
+Use the plugin's default permission for a trusted application window.
+If you also call `subscribeState()`, grant `core:event:allow-listen` and
+`core:event:allow-unlisten` in the same capability.
 
 ```json
 {
@@ -106,32 +140,34 @@ import {
   activateAndGetState,
   bootstrapState,
   stateHasEntitlement,
-  subscribeState,
+  type LicenseSeatState,
 } from '@licenseseat/tauri-plugin';
 
-let state = await bootstrapState();
+function hasPro(state: LicenseSeatState): boolean {
+  return state.isValid && stateHasEntitlement(state, 'pro-features');
+}
 
-const unsubscribe = await subscribeState(
-  ({ state: next }) => {
-    state = next;
-    renderPaidFeatures(stateHasEntitlement(state, 'pro-features'));
-  },
-  {
-    emitCurrent: true,
-    onError: (error) => reportLicensingError(error),
-  },
-);
+export async function restorePro() {
+  return hasPro(await bootstrapState());
+}
 
-// From the activation UI:
-state = await activateAndGetState(customerLicenseKey);
+// Invoke only when the user submits a license key.
+export async function activatePro(licenseKey: string) {
+  return hasPro(await activateAndGetState(licenseKey));
+}
 ```
 
-The plugin starts one native restore automatically. `bootstrapState()` is idempotent and does not perform an extra validation by default; pass `{ validateIfActivated: true }` only when an additional online check is intentional.
+Call `restorePro()` on startup. Keep paid features disabled until the
+result is true, including while a request is pending or if it rejects.
+Offer recovery after an unsuccessful restore. Recheck access before using
+a paid feature. You can also use `subscribeState()` to update the UI.
 
 ## Version-gated licenses
 
 Set `config.software_version = Some("3.2.1".into())` before constructing the
-client, including on startup before restore. In Tauri use `softwareVersion`.
+client, including on startup before restore. The corresponding Tauri setting
+`softwareVersion` requires the 0.7 workspace plugin. The published 0.6.5
+plugin cannot send this field.
 This optional declaration is sent on activation, validation, heartbeats,
 machine-file and legacy offline-token requests even when `telemetry_enabled`
 is false.
@@ -215,7 +251,7 @@ supported authorization-state rollback path.
 To use system TLS, replace the `licenseseat` entry under `[dependencies]` in the quick start.
 
 ```toml
-licenseseat = { version = "0.7.0", default-features = false, features = ["native-tls", "offline"] }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 ## Tauri capability boundary

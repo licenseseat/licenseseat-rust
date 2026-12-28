@@ -1,17 +1,24 @@
 //! Exercise an online activation followed by signed offline restoration.
 //!
+//! Run with `--activate-test-license` and a disposable test product and license.
+//! Each invocation uses a fresh installation and can consume a seat. Cleaning up
+//! the temporary files leaves that seat allocated.
+//!
 //! Required environment variables:
 //!
 //! ```text
 //! LICENSESEAT_API_KEY=pk_live_xxx
 //! LICENSESEAT_PRODUCT_SLUG=your-product
-//! LICENSESEAT_LICENSE_KEY=customer-license
+//! LICENSESEAT_LICENSE_KEY=disposable-test-license
 //! LICENSESEAT_SIGNING_PUBLIC_KEY=base64-ed25519-public-key
 //! LICENSESEAT_SIGNING_KEY_ID=key-id
 //! ```
 //!
 //! `LICENSESEAT_BASE_URL` defaults to the production API. Set the optional
 //! `LICENSESEAT_ENTITLEMENT_KEY` to prove a specific offline entitlement.
+
+#[path = "support/offline_setup.rs"]
+mod offline_setup;
 
 use licenseseat::{Config, LicenseSeat, LicenseStatus, OfflineFallbackMode};
 use std::{env, time::Duration};
@@ -21,7 +28,19 @@ fn required(name: &str) -> String {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), &'static str> {
+    if !env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--activate-test-license")])
+    {
+        return Err("Use --activate-test-license only with a disposable test license.");
+    }
+    run()
+        .await
+        .map_err(|_| "Could not verify offline restoration.")
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = required("LICENSESEAT_API_KEY");
     let product_slug = required("LICENSESEAT_PRODUCT_SLUG");
     let license_key = required("LICENSESEAT_LICENSE_KEY");
@@ -48,8 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let online = LicenseSeat::try_new(config.clone())?;
-    online.activate(&license_key).await?;
-    online.sync_offline_assets().await?;
+    offline_setup::activate_and_wait(&online, &license_key).await?;
     let online_validation = online.validate().await?;
     if !online_validation.valid {
         return Err("online validation did not grant the license".into());
@@ -61,13 +79,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let offline = LicenseSeat::try_new(offline_config)?;
     let restored = offline.restore_license().await;
     if !restored.restored || !matches!(&restored.status, LicenseStatus::OfflineValid { .. }) {
-        return Err(format!("signed offline restoration failed: {restored:?}").into());
+        return Err("Signed offline restoration failed.".into());
     }
 
     if let Ok(entitlement) = env::var("LICENSESEAT_ENTITLEMENT_KEY") {
         let status = offline.check_entitlement(&entitlement);
         if !status.active {
-            return Err(format!("offline entitlement {entitlement:?} was not granted").into());
+            return Err("The requested offline entitlement was not granted.".into());
         }
     }
 

@@ -12,11 +12,22 @@
 //!
 //! ## Installation
 //!
-//! Add the plugin to your `Cargo.toml`:
+//! From a Tauri 2 app root, install the published plugin and frontend guest.
+//! The GitHub 0.7.0 release covers the standalone Rust core.
 //!
-//! ```toml
-//! [dependencies]
-//! tauri-plugin-licenseseat = "0.7.0"
+//! ```bash
+//! (cd src-tauri && cargo add tauri-plugin-licenseseat@=0.6.5)
+//! npm install --save-exact @licenseseat/tauri-plugin@0.6.0
+//! ```
+//!
+//! For the **unpublished 0.7.0 workspace pair** only, check out `licenseseat-rust`
+//! at `v0.7.0` beside the app and use these commands instead. Retain the checkout
+//! and local tarball for subsequent installs.
+//!
+//! ```bash
+//! (cd src-tauri && cargo add --path ../../licenseseat-rust/crates/tauri-plugin-licenseseat)
+//! (cd ../licenseseat-rust/crates/tauri-plugin-licenseseat && npm ci && npm pack)
+//! npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.0.tgz
 //! ```
 //!
 //! Register the plugin in your Tauri app:
@@ -50,14 +61,31 @@
 //!
 //! ## JavaScript API
 //!
+//! Grant `licenseseat:default` to the trusted window in `src-tauri/capabilities/`.
+//! Call `restorePro()` on startup. Keep Pro disabled on a false result or rejection.
+//! Call `activatePro` only after the user submits a key. Never activate or
+//! deactivate automatically on restore or exit.
+//!
 //! ```typescript
-//! import { activate, validate, deactivate, checkEntitlement } from '@licenseseat/tauri-plugin';
+//! import {
+//!   activateAndGetState,
+//!   bootstrapState,
+//!   stateHasEntitlement,
+//!   type LicenseSeatState,
+//! } from '@licenseseat/tauri-plugin';
 //!
-//! // Activate a license
-//! const license = await activate('LICENSE-KEY');
+//! function hasPro(state: LicenseSeatState) {
+//!   return state.isValid && stateHasEntitlement(state, 'pro-features');
+//! }
 //!
-//! // Check entitlements
-//! const hasPro = await checkEntitlement('pro-features');
+//! export async function restorePro() {
+//!   return hasPro(await bootstrapState());
+//! }
+//!
+//! // Call only from the user's activation form.
+//! export async function activatePro(licenseKey: string) {
+//!   return hasPro(await activateAndGetState(licenseKey));
+//! }
 //! ```
 
 // Re-export the core SDK for Rust users
@@ -179,6 +207,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, PluginConfig> {
 
 /// Initialize the LicenseSeat plugin from a typed Rust configuration.
 ///
+/// In this 0.7.0 workspace the JSON section can be omitted. The published
+/// 0.6.5 plugin still needs a `plugins.licenseseat` section with `apiKey` and
+/// `productSlug` because Tauri deserializes it before the override is applied.
+///
 /// This is useful when a release pipeline injects public LicenseSeat trust
 /// configuration at compile time instead of writing it to `tauri.conf.json`.
 /// The supplied value completely replaces the optional JSON plugin
@@ -199,7 +231,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, PluginConfig> {
 /// };
 ///
 /// tauri::Builder::default()
-///     .plugin(tauri_plugin_licenseseat::init_with_config(config));
+///     .plugin(tauri_plugin_licenseseat::init_with_config(config))
+///     .run(tauri::generate_context!())
+///     .expect("failed to run Tauri application");
 /// ```
 pub fn init_with_config<R: Runtime>(config: PluginConfig) -> TauriPlugin<R, PluginConfig> {
     build_plugin(Some(config))
