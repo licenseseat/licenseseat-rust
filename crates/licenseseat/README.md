@@ -4,21 +4,27 @@ Async Rust SDK for LicenseSeat. It supports online license lifecycle operations,
 
 ## Install
 
-Use the [0.7.0 core release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.0)
+Use the [0.7.1 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.1)
 from GitHub. Commit the generated `Cargo.lock` so later builds resolve the
-same revision. Registry versions and the Tauri packages ship separately.
+same revision.
 
 ```toml
 [dependencies]
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0" }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1" }
 ```
+
+crates.io is an optional source for the same version. Check it first with
+`cargo info --registry crates-io licenseseat@0.7.1`. If the command succeeds
+and reports 0.7.1, `licenseseat = "0.7.1"` is equivalent. If it fails, keep
+the GitHub entry. A Tauri application takes the core through
+`tauri-plugin-licenseseat` and needs no separate entry.
 
 Default features are `rustls` and `offline`. Rust 1.85 or newer is required.
 
 ```toml
 # To switch to system TLS, replace the licenseseat entry above.
 [dependencies]
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0", default-features = false, features = ["native-tls", "offline"] }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 Remote endpoints require HTTPS and a TLS feature. A build with neither `rustls` nor `native-tls` is useful only for loopback HTTP tests. Plain HTTP and disabled certificate validation are rejected for non-loopback hosts.

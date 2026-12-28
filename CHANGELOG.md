@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-28
+
+Documentation and packaging release. Library code is unchanged from 0.7.0
+apart from the reported version.
+
+### Upgrading
+
+- The core, the native Tauri plugin and the `@licenseseat/tauri-plugin` guest
+  are released together as 0.7.1. Install Rust crates from the `v0.7.1` tag
+  and the guest from the `licenseseat-tauri-plugin-0.7.1.tgz` release asset
+  after verifying its `.sha256` file. Use crates.io or npm only after the
+  availability checks in the README succeed.
+
+### Fixed
+
+- Every shipped startup example now restores the saved activation, waits for
+  the result and never activates again on launch. This corrects the
+  `LicenseSeat` example in the Rust API docs, the `LicenseSeat` class example
+  in the guest and the `dev_heartbeat` example.
+- `dev_heartbeat` activates only with `--activate` and keeps the seat on
+  exit unless run with `--release-seat`. It no longer reads
+  `LICENSESEAT_LICENSE_KEY` on ordinary runs.
+- Install instructions no longer describe registry versions. They point to
+  the 0.7.1 release for all three packages.
+
 ## [0.7.0] - 2026-12-27
 
 ### Upgrading

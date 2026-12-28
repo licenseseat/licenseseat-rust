@@ -707,6 +707,9 @@ async function invokeLicenseSeat<T>(
 /**
  * Activate a license key.
  *
+ * Call only when the user submits a key. On startup use `bootstrapState()`,
+ * which restores the saved activation without activating again.
+ *
  * @param licenseKey - The license key to activate
  * @param options - Optional activation options
  * @returns The activated license details
@@ -1265,8 +1268,14 @@ export async function reset(): Promise<void> {
  * ```typescript
  * const sdk = new LicenseSeat();
  *
- * await sdk.activate('LICENSE-KEY');
- * const status = await sdk.getStatus();
+ * // On startup, wait for the native restore. Never activate here.
+ * const state = await sdk.bootstrapState();
+ * const pro = state.isValid && sdk.stateHasEntitlement(state, 'pro-features');
+ *
+ * // Call only from the user's activation form.
+ * async function submitKey(licenseKey: string) {
+ *   return sdk.activateAndGetState(licenseKey);
+ * }
  * ```
  */
 const sharedApi = {

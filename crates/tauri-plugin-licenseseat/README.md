@@ -16,33 +16,72 @@ An `sk_*` secret key is rejected during plugin setup. Secret keys must remain on
 
 ## Install and register
 
-### Published pair
+The native plugin and the JavaScript guest are released as a pair under one
+version. Use the same version of both and keep both lockfiles. Run these
+commands from the Tauri app root, beside `src-tauri/`.
 
-Run these commands from the Tauri app root, beside `src-tauri/`.
-The native plugin on crates.io is 0.6.5 and its npm guest is 0.6.0.
-Keep both lockfiles. The GitHub 0.7.0 release covers the standalone Rust core.
+### Release pair (0.7.1)
+
+Install both halves from the
+[0.7.1 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.1)
+on GitHub. The Rust side resolves the fixed `v0.7.1` tag. The guest is the
+release asset `licenseseat-tauri-plugin-0.7.1.tgz`, verified against its
+`.sha256` file before installation.
 
 ```bash
-(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.6.5)
-npm install --save-exact @licenseseat/tauri-plugin@0.6.0
+(cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.1)
+
+mkdir -p vendor && cd vendor
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz.sha256
+sha256sum -c licenseseat-tauri-plugin-0.7.1.tgz.sha256 && cd .. &&
+  npm install ./vendor/licenseseat-tauri-plugin-0.7.1.tgz
 ```
 
-### Workspace only (0.7.0)
+The guest is installed only after the checksum command prints
+`licenseseat-tauri-plugin-0.7.1.tgz: OK`. On macOS use `shasum -a 256 -c`.
+On Windows compare the `Get-FileHash` result with the `.sha256` file
+before running `npm install`.
+Keep the verified tarball in the project. `package.json` refers to it by
+path and `package-lock.json` pins its hash.
 
-Neither Tauri package is published at 0.7.0. To test both halves locally,
-use a checkout of `licenseseat-rust` at `v0.7.0` beside your app directory.
-Run the following from the app root instead of the registry commands.
+The plugin includes the matching core SDK as
+`tauri_plugin_licenseseat::licenseseat`. Do not add a second `licenseseat`
+dependency from another source.
+
+### Registries
+
+crates.io and npm are optional sources for the same pair. Check both first.
+A command that fails means that registry does not serve 0.7.1.
+
+```bash
+cargo info --registry crates-io tauri-plugin-licenseseat@0.7.1
+npm view @licenseseat/tauri-plugin@0.7.1 version
+```
+
+Only when both succeed and report 0.7.1, the registry commands install the
+same pair. Otherwise use the release pair above.
+
+```bash
+(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.7.1)
+npm install --save-exact @licenseseat/tauri-plugin@0.7.1
+```
+
+### Build from source
+
+To build both halves yourself, use a checkout of `licenseseat-rust` at
+`v0.7.1` beside your app directory. Run the following from the app root
+instead of the commands above.
 
 ```bash
 (cd src-tauri && cargo add --path ../../licenseseat-rust/crates/tauri-plugin-licenseseat)
 (cd ../licenseseat-rust/crates/tauri-plugin-licenseseat && npm ci && npm pack)
-npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.0.tgz
+npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.1.tgz
 ```
 
 Keep the checkout and packed guest at those paths for clean installs.
-Adding a newer core dependency alone does not upgrade the plugin.
 
-### Register either pair
+### Register the plugin
 
 Add the plugin to the existing builder in `src-tauri/src/lib.rs` or `main.rs`.
 
@@ -111,7 +150,7 @@ All durations are seconds.
 | `telemetryEnabled` | `true` | OS/SDK/app/coarse-capacity/locale fields |
 | `debug` | `false` | Sensitive fields stay redacted |
 | `emitFrontendEvents` | `true` | Set `false` for a native-facade integration; native Rust subscribers are unaffected |
-| `softwareVersion` | omitted | 0.7.0 workspace only. Explicit license version, also sent when telemetry is off |
+| `softwareVersion` | omitted | Requires 0.7.0 or later. Explicit license version, also sent when telemetry is off |
 | `appVersion` | Tauri package version | Telemetry |
 | `appBuild` | none | Telemetry |
 
@@ -156,8 +195,8 @@ The generic frontend surface necessarily sees a user-entered license key and can
 
 ### Typed configuration
 
-In the 0.7.0 workspace, `init_with_config` can replace the JSON section entirely.
-With plugin 0.6.5, keep `plugins.licenseseat` with both `apiKey` and `productSlug`
+Since 0.7.0, `init_with_config` can replace the JSON section entirely.
+With a 0.6 plugin, keep `plugins.licenseseat` with both `apiKey` and `productSlug`
 even when using this override. Tauri deserializes the JSON before plugin setup.
 Use this in your entry point in place of the `init()` example.
 
@@ -253,7 +292,7 @@ Activation immediately establishes a trusted online grant. `activateAndGetState`
 
 Use `hasEntitlement`, `checkEntitlement`, `getEntitlements`, or the entitlement fields in `getState`. Do not gate from `getLicense` or raw `validation.license.activeEntitlements`; diagnostic data can exist while the process is pending/untrusted.
 
-**0.7.0 workspace only.** The online `updates` entitlement can include `minimumVersion` (inclusive)
+**Requires 0.7.0 or later.** The online `updates` entitlement can include `minimumVersion` (inclusive)
 and `belowVersion` (exclusive) in renderer responses. Either may be absent.
 Configure `softwareVersion` at startup so the server can decide coverage
 even with telemetry off. Continue gating access on the trusted SDK status.
@@ -332,7 +371,7 @@ Normalization handles Error objects, strings, structured objects, nested Tauri p
 
 ## Build and verify
 
-For the 0.7.0 workspace, use Node 22 for the guest tests.
+Use Node 22 for the guest tests.
 
 ```bash
 # Rust side, from the workspace root

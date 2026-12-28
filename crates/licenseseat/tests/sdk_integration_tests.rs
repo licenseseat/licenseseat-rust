@@ -1669,6 +1669,64 @@ async fn restore_on_an_established_state_answers_from_one_observation() {
     );
 }
 
+/// The documented startup path: a first launch restores nothing and sends
+/// nothing, and a relaunch confirms the saved activation without activating
+/// again.
+#[tokio::test]
+async fn relaunch_restores_the_saved_activation_without_activating_again() {
+    let server = MockServer::start().await;
+    let license_key = "RELAUNCH-RESTORE-LICENSE";
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"/products/.*/licenses/activate"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(activation_response(license_key, "device-123")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/products/.*/licenses/validate"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(validation_response(true, license_key)),
+        )
+        .mount(&server)
+        .await;
+
+    let mut config = test_config(&server.uri());
+    let storage = tempfile::tempdir().unwrap();
+    config.storage_path = Some(storage.path().into());
+    config.network_recheck_interval = Duration::ZERO;
+    config.offline_token_refresh_interval = Duration::ZERO;
+
+    let first_launch = LicenseSeat::try_new(config.clone()).unwrap();
+    let fresh = first_launch.restore_license().await;
+    assert!(!fresh.restored);
+    assert!(fresh.license.is_none() && fresh.validation.is_none() && fresh.error.is_none());
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // The user submits a key once.
+    first_launch.activate(license_key).await.unwrap();
+    first_launch.stop_background_tasks();
+    drop(first_launch);
+
+    let relaunch = LicenseSeat::try_new(config).unwrap();
+    assert!(relaunch.current_license().is_some());
+    let restored = relaunch.restore_license().await;
+    assert!(restored.restored, "restore failed: {restored:?}");
+    assert!(matches!(restored.status, LicenseStatus::Active { .. }));
+    relaunch.stop_background_tasks();
+
+    let activations = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/licenses/activate"))
+        .count();
+    assert_eq!(activations, 1, "startup restore must not activate again");
+}
+
 // ============================================================================
 // Heartbeat Tests
 // ============================================================================

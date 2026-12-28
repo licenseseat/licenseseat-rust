@@ -1,6 +1,9 @@
 //! StressTest - Comprehensive SDK stress test for LicenseSeat Rust SDK
 //!
-//! This example mimics a real Tauri/Rust application and tests all SDK functionality:
+//! This is a test harness for a disposable test license, not a startup
+//! template. It activates and deactivates repeatedly to exercise all SDK
+//! functionality. An application restores on startup and activates only when
+//! the user submits a key (see `dev_heartbeat.rs`).
 //!
 //! Scenario 1:  Activation with telemetry enabled
 //! Scenario 2:  Validation with telemetry

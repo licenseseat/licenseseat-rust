@@ -15,7 +15,8 @@ The official LicenseSeat SDK for Rust applications and Tauri 2 desktop apps. The
 
 The standalone `licenseseat` crate supports Rust 1.85+ and has no Tauri
 dependency. The Tauri plugin in this workspace requires Rust 1.88+.
-The plugin and its JavaScript guest have a separate release schedule.
+The core, the plugin and its JavaScript guest share one version and one
+release tag. Use the same version of all three.
 Client applications must embed a publishable `pk_*` key. A secret `sk_*` key
 is server authority and must never ship in an application.
 
@@ -23,9 +24,10 @@ is server authority and must never ship in an application.
 
 ### Rust
 
-Use the [0.7.0 core release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.0)
+Use the [0.7.1 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.1)
 from GitHub. Commit the generated `Cargo.lock` so later builds resolve the
-same revision. Registry versions and the Tauri packages ship separately.
+same revision. See [Registry installs](#registry-installs) before using
+crates.io or npm instead.
 
 Use the first example in a fresh Rust application. Replace the product slug,
 publishable key and entitlement. For a first activation, supply
@@ -35,7 +37,7 @@ In a desktop app, get the key from the activation form instead.
 
 ```toml
 [dependencies]
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0" }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -85,17 +87,28 @@ Use `LicenseSeat::try_new` in production so invalid configuration or unavailable
 
 ### Tauri 2
 
-The published plugin and frontend pair use the 0.6 series. From the
-application root, install both halves and commit both lockfiles.
+The native plugin and the frontend guest are a pair. Install both halves
+of 0.7.1 from the same GitHub release and commit both lockfiles. Run these
+commands from the application root, beside `src-tauri/`.
 
 ```bash
-(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.6.5)
-npm install --save-exact @licenseseat/tauri-plugin@0.6.0
+(cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.1)
+
+mkdir -p vendor && cd vendor
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz.sha256
+sha256sum -c licenseseat-tauri-plugin-0.7.1.tgz.sha256 && cd .. &&
+  npm install ./vendor/licenseseat-tauri-plugin-0.7.1.tgz
 ```
 
-The [plugin guide](crates/tauri-plugin-licenseseat) covers the separate
-0.7 workspace build. Installing a newer standalone core does not upgrade
-the plugin.
+The guest is installed only after the checksum command prints
+`licenseseat-tauri-plugin-0.7.1.tgz: OK`. On macOS use `shasum -a 256 -c`.
+Keep the verified tarball in the project. `package.json` refers to it by
+path and `package-lock.json` pins its hash. The plugin includes the matching
+core SDK as `tauri_plugin_licenseseat::licenseseat`.
+
+The [plugin guide](crates/tauri-plugin-licenseseat) covers configuration,
+capabilities and a build from source.
 
 Register the plugin on the existing builder in `src-tauri/src/main.rs`.
 
@@ -162,12 +175,32 @@ result is true, including while a request is pending or if it rejects.
 Offer recovery after an unsuccessful restore. Recheck access before using
 a paid feature. You can also use `subscribeState()` to update the UI.
 
+### Registry installs
+
+The GitHub release is the reference source for 0.7.1. crates.io and npm are
+optional sources for the same version. Check each one before relying on it.
+A command that fails means that registry does not serve 0.7.1.
+
+```bash
+cargo info --registry crates-io licenseseat@0.7.1
+cargo info --registry crates-io tauri-plugin-licenseseat@0.7.1
+npm view @licenseseat/tauri-plugin@0.7.1 version
+```
+
+For each check that succeeds and reports 0.7.1, the registry form is
+`licenseseat = "0.7.1"` in `Cargo.toml`,
+`cargo add tauri-plugin-licenseseat@=0.7.1` and
+`npm install --save-exact @licenseseat/tauri-plugin@0.7.1`. Otherwise keep
+the GitHub install. In one application, take the core and the plugin from the
+same source. A registry core beside a GitHub plugin builds two separate
+copies of the SDK.
+
 ## Version-gated licenses
 
 Set `config.software_version = Some("3.2.1".into())` before constructing the
 client, including on startup before restore. The corresponding Tauri setting
-`softwareVersion` requires the 0.7 workspace plugin. The published 0.6.5
-plugin cannot send this field.
+`softwareVersion` requires plugin 0.7.0 or later. A 0.6 plugin cannot send
+this field.
 This optional declaration is sent on activation, validation, heartbeats,
 machine-file and legacy offline-token requests even when `telemetry_enabled`
 is false.
@@ -251,7 +284,7 @@ supported authorization-state rollback path.
 To use system TLS, replace the `licenseseat` entry under `[dependencies]` in the quick start.
 
 ```toml
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.0", default-features = false, features = ["native-tls", "offline"] }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 ## Tauri capability boundary

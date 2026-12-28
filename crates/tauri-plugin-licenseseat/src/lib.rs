@@ -12,23 +12,23 @@
 //!
 //! ## Installation
 //!
-//! From a Tauri 2 app root, install the published plugin and frontend guest.
-//! The GitHub 0.7.0 release covers the standalone Rust core.
+//! The native plugin and the frontend guest are released as a pair under one
+//! version. From a Tauri 2 app root, install both halves of 0.7.1 from the
+//! GitHub release. The guest is installed only after its checksum verifies.
+//! Keep the verified tarball in the project.
 //!
 //! ```bash
-//! (cd src-tauri && cargo add tauri-plugin-licenseseat@=0.6.5)
-//! npm install --save-exact @licenseseat/tauri-plugin@0.6.0
+//! (cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.1)
+//! mkdir -p vendor && cd vendor
+//! curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz
+//! curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz.sha256
+//! sha256sum -c licenseseat-tauri-plugin-0.7.1.tgz.sha256 && cd .. &&
+//!   npm install ./vendor/licenseseat-tauri-plugin-0.7.1.tgz
 //! ```
 //!
-//! For the **unpublished 0.7.0 workspace pair** only, check out `licenseseat-rust`
-//! at `v0.7.0` beside the app and use these commands instead. Retain the checkout
-//! and local tarball for subsequent installs.
-//!
-//! ```bash
-//! (cd src-tauri && cargo add --path ../../licenseseat-rust/crates/tauri-plugin-licenseseat)
-//! (cd ../licenseseat-rust/crates/tauri-plugin-licenseseat && npm ci && npm pack)
-//! npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.0.tgz
-//! ```
+//! crates.io and npm are optional sources for the same pair. Before using
+//! them, run the availability checks in the plugin README. The README also
+//! covers a build from source.
 //!
 //! Register the plugin in your Tauri app:
 //!
@@ -207,9 +207,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R, PluginConfig> {
 
 /// Initialize the LicenseSeat plugin from a typed Rust configuration.
 ///
-/// In this 0.7.0 workspace the JSON section can be omitted. The published
-/// 0.6.5 plugin still needs a `plugins.licenseseat` section with `apiKey` and
-/// `productSlug` because Tauri deserializes it before the override is applied.
+/// Since 0.7.0 the JSON section can be omitted. A 0.6 plugin still needs a
+/// `plugins.licenseseat` section with `apiKey` and `productSlug` because
+/// Tauri deserializes it before the override is applied.
 ///
 /// This is useful when a release pipeline injects public LicenseSeat trust
 /// configuration at compile time instead of writing it to `tauri.conf.json`.

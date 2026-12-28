@@ -45,11 +45,11 @@ const MAX_MACHINE_FILE_TTL_SECONDS: i64 = 36_600 * 86_400;
 /// async fn main() -> licenseseat::Result<()> {
 ///     let sdk = LicenseSeat::try_new(Config::new("api-key", "product-slug"))?;
 ///
-///     // Activate a license
-///     let license = sdk.activate("LICENSE-KEY").await?;
+///     // On startup, restore and wait. Never activate here: a relaunch must
+///     // not take another seat. Activate only when the user submits a key.
+///     let restored = sdk.restore_license().await;
 ///
-///     // Check entitlements
-///     if sdk.check_entitlement("pro").active {
+///     if restored.restored && sdk.check_entitlement("pro").active {
 ///         println!("Pro features enabled!");
 ///     }
 ///

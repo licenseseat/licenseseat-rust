@@ -8,8 +8,10 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import {
   LICENSESEAT_EVENTS,
   LICENSESEAT_STATE_EVENTS,
+  LicenseSeat,
   LicenseSeatPluginError,
   activateAndGetState,
+  bootstrapState,
   subscribeState,
 } from '../dist/index.js';
 
@@ -90,6 +92,30 @@ test('activateAndGetState does not perform a redundant validation request', asyn
     'plugin:licenseseat|activate',
     'plugin:licenseseat|get_state',
   ]);
+});
+
+test('bootstrapState restores on startup without activating', async () => {
+  const commands = [];
+  let rejectRestore = false;
+  mockIPC((command) => {
+    commands.push(command);
+    if (command === 'plugin:licenseseat|restore_license') {
+      if (rejectRestore) throw new Error('restore unavailable');
+      return { restored: true, status: { status: 'active' } };
+    }
+    if (command === 'plugin:licenseseat|get_state') return state(1);
+    return undefined;
+  });
+
+  assert.equal((await bootstrapState()).isValid, true);
+  assert.equal((await new LicenseSeat().bootstrapState()).isValid, true);
+  rejectRestore = true;
+  assert.equal((await bootstrapState()).fingerprint, 'installation-1');
+
+  assert.deepEqual(
+    commands,
+    Array(3).fill(['plugin:licenseseat|restore_license', 'plugin:licenseseat|get_state']).flat(),
+  );
 });
 
 test('subscribeState de-duplicates repeated event registrations', async () => {
