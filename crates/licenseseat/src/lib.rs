@@ -30,18 +30,14 @@
 //!         ..Default::default()
 //!     })?;
 //!
-//!     // Activate a license
-//!     let license = sdk.activate("USER-LICENSE-KEY").await?;
-//!     println!("Activated! Device ID: {}", license.device_id);
-//!
-//!     // Check entitlements
-//!     let status = sdk.check_entitlement("pro-features");
-//!     if status.active {
+//!     // Restore at startup. A missing grant leaves paid features disabled.
+//!     let restored = sdk.restore_license().await;
+//!     if restored.restored && sdk.has_entitlement("pro-features") {
 //!         println!("Pro features enabled!");
 //!     }
 //!
-//!     // Deactivate when done
-//!     sdk.deactivate().await?;
+//!     // Call sdk.activate(key).await only on explicit key submission.
+//!     // Reserve sdk.deactivate().await for a request to release this device.
 //!
 //!     Ok(())
 //! }

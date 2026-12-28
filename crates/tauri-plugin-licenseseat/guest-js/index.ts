@@ -5,18 +5,25 @@
  *
  * @example
  * ```typescript
- * import { activate, getStatus, hasEntitlement } from '@licenseseat/tauri-plugin';
+ * import {
+ *   activateAndGetState,
+ *   bootstrapState,
+ *   stateHasEntitlement,
+ *   type LicenseSeatState,
+ * } from '@licenseseat/tauri-plugin';
  *
- * // Activate a license
- * const license = await activate('YOUR-LICENSE-KEY');
+ * function hasPro(state: LicenseSeatState) {
+ *   return state.isValid && stateHasEntitlement(state, 'pro-features');
+ * }
  *
- * // Check status
- * const status = await getStatus();
- * console.log(status.status); // 'active' | 'inactive' | 'invalid' | ...
+ * // On startup, keep Pro disabled if this returns false or rejects.
+ * export async function restorePro() {
+ *   return hasPro(await bootstrapState());
+ * }
  *
- * // Check entitlements
- * if (await hasEntitlement('pro-features')) {
- *   // Enable pro features
+ * // Call only from the user's activation form.
+ * export async function activatePro(licenseKey: string) {
+ *   return hasPro(await activateAndGetState(licenseKey));
  * }
  * ```
  */

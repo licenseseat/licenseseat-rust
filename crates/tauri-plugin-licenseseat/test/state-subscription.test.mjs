@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { afterEach, test } from 'node:test';
 
 import { emit } from '@tauri-apps/api/event';
@@ -12,6 +13,8 @@ import {
   subscribeState,
 } from '../dist/index.js';
 
+// Node 18's test runner needs Web Crypto for the Tauri event mock.
+globalThis.crypto ??= webcrypto;
 globalThis.window = globalThis;
 
 const delay = (milliseconds) =>

@@ -6,7 +6,7 @@ The Rust plugin owns durable state, network/crypto work, restoration, and backgr
 
 ## Requirements
 
-- Rust 1.88+
+- Rust 1.88+ for the plugin. Your Tauri dependency tree may require a newer compiler.
 - Tauri 2
 - Node 18+ for building the JavaScript package
 - `@tauri-apps/api >=2 <3`
@@ -16,12 +16,35 @@ An `sk_*` secret key is rejected during plugin setup. Secret keys must remain on
 
 ## Install and register
 
-These commands target the 0.7 plugin and guest in this workspace. Check that both versions have been published before using them. The standalone Rust core is released separately.
+### Published pair
+
+Run these commands from the Tauri app root, beside `src-tauri/`.
+The native plugin on crates.io is 0.6.5 and its npm guest is 0.6.0.
+Keep both lockfiles. The GitHub 0.7.0 release covers the standalone Rust core.
 
 ```bash
-cargo add tauri-plugin-licenseseat@0.7.0
-npm add @licenseseat/tauri-plugin@0.7.0
+(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.6.5)
+npm install --save-exact @licenseseat/tauri-plugin@0.6.0
 ```
+
+### Workspace only (0.7.0)
+
+Neither Tauri package is published at 0.7.0. To test both halves locally,
+use a checkout of `licenseseat-rust` at `v0.7.0` beside your app directory.
+Run the following from the app root instead of the registry commands.
+
+```bash
+(cd src-tauri && cargo add --path ../../licenseseat-rust/crates/tauri-plugin-licenseseat)
+(cd ../licenseseat-rust/crates/tauri-plugin-licenseseat && npm ci && npm pack)
+npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.0.tgz
+```
+
+Keep the checkout and packed guest at those paths for clean installs.
+Adding a newer core dependency alone does not upgrade the plugin.
+
+### Register either pair
+
+Add the plugin to the existing builder in `src-tauri/src/lib.rs` or `main.rs`.
 
 ```rust,ignore
 fn main() {
@@ -34,14 +57,18 @@ fn main() {
 
 ## Production configuration
 
+Merge this section into `src-tauri/tauri.conf.json`. Use your product slug
+and a publishable key scoped to that product. Allow `licenses:activate` and
+`licenses:validate`, plus `licenses:heartbeat` for the default heartbeat.
+For offline startup, allow `licenses:machine_file` and pin your real
+`signingPublicKey` and `signingKeyId` together.
+
 ```json
 {
   "plugins": {
     "licenseseat": {
       "apiKey": "pk_live_your_publishable_key",
       "productSlug": "your-product",
-      "signingPublicKey": "BASE64_ED25519_PUBLIC_KEY",
-      "signingKeyId": "production-key-v1",
       "offlineFallbackMode": "networkOnly",
       "telemetryEnabled": true,
       "sendFingerprintComponents": false,
@@ -84,7 +111,7 @@ All durations are seconds.
 | `telemetryEnabled` | `true` | OS/SDK/app/coarse-capacity/locale fields |
 | `debug` | `false` | Sensitive fields stay redacted |
 | `emitFrontendEvents` | `true` | Set `false` for a native-facade integration; native Rust subscribers are unaffected |
-| `softwareVersion` | omitted | Explicit license version, also sent when telemetry is off |
+| `softwareVersion` | omitted | 0.7.0 workspace only. Explicit license version, also sent when telemetry is off |
 | `appVersion` | Tauri package version | Telemetry |
 | `appBuild` | none | Telemetry |
 
@@ -96,11 +123,19 @@ No renderer command is usable until its Tauri capability grants permission.
 
 ### Default application surface
 
+Merge these permissions into the trusted main window’s existing capability
+in `src-tauri/capabilities/`. The two event permissions support `subscribeState`
+and are already included in `core:default`.
+
 ```json
 {
   "identifier": "main",
   "windows": ["main"],
-  "permissions": ["licenseseat:default"]
+  "permissions": [
+    "licenseseat:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
 }
 ```
 
@@ -119,7 +154,12 @@ Grant sets only to the windows/webviews that require them. Do not combine Licens
 
 The generic frontend surface necessarily sees a user-entered license key and can retrieve license state. For a higher-assurance product, register the plugin/core SDK natively with `emitFrontendEvents: false`, grant no generic LicenseSeat permissions to the renderer, and expose a small app-specific Rust command facade that returns redacted state and performs entitlement checks again around native value-producing operations. Disabling the bridge prevents raw generic lifecycle payloads from being broadcast to renderers; native `LicenseSeat::subscribe()` consumers still receive the full event stream.
 
-Typed compile-time configuration is also available when release trust material is injected by the build pipeline:
+### Typed configuration
+
+In the 0.7.0 workspace, `init_with_config` can replace the JSON section entirely.
+With plugin 0.6.5, keep `plugins.licenseseat` with both `apiKey` and `productSlug`
+even when using this override. Tauri deserializes the JSON before plugin setup.
+Use this in your entry point in place of the `init()` example.
 
 ```rust,ignore
 let config = tauri_plugin_licenseseat::PluginConfig {
@@ -132,10 +172,12 @@ let config = tauri_plugin_licenseseat::PluginConfig {
 };
 
 tauri::Builder::default()
-    .plugin(tauri_plugin_licenseseat::init_with_config(config));
+    .plugin(tauri_plugin_licenseseat::init_with_config(config))
+    .run(tauri::generate_context!())
+    .expect("failed to run Tauri application");
 ```
 
-`init_with_config` replaces the optional JSON plugin configuration rather than merging two sources of truth. These values are public client configuration embedded in the application, not secrets.
+The typed configuration takes precedence as a whole. Embed only public client configuration.
 
 ## Startup and state
 
@@ -149,33 +191,53 @@ Plugin setup:
 
 Persisted unsigned online state is `pending` after restart and grants no entitlements until current online or pinned-key signed-offline verification establishes trust.
 
+Call `restorePro()` on startup. Enable Pro only when it returns `true`.
+On a missing license, a refusal or a rejected promise, leave Pro disabled
+and offer recovery. Never activate or release a seat as part of startup.
+Call `activatePro` only when the user submits a key. Disable the form while
+a request is pending and leave the seat in place on normal exit.
+
 ```typescript
 import {
+  activateAndGetState,
   bootstrapState,
   stateHasEntitlement,
-  subscribeState,
   type LicenseSeatState,
 } from '@licenseseat/tauri-plugin';
 
-let state: LicenseSeatState = await bootstrapState();
+function hasPro(state: LicenseSeatState) {
+  return state.isValid && stateHasEntitlement(state, 'pro-features');
+}
 
-const unsubscribe = await subscribeState(
-  ({ eventName, state: nextState }) => {
-    state = nextState;
-    updateUi({
-      status: state.clientStatus,
-      paid: stateHasEntitlement(state, 'pro-features'),
-      source: eventName,
-    });
-  },
-  {
-    emitCurrent: true,
-    onError: (error) => reportError(error),
-  },
-);
+export async function restorePro() {
+  return hasPro(await bootstrapState());
+}
+
+// Call only from the user's activation form.
+export async function activatePro(licenseKey: string) {
+  return hasPro(await activateAndGetState(licenseKey));
+}
 ```
 
-`bootstrapState()` calls the idempotent native restore and returns the latest observable state. It defaults `validateIfActivated` to `false`, avoiding duplicate validation with plugin setup. Pass `true` only when an explicit extra online validation is desired.
+`bootstrapState()` attempts native restore and then reads the latest state.
+It catches restore errors, so a missing `state.license` does not prove a first
+launch. The state read itself can reject.
+By default `validateIfActivated` is `false`, so the helper requests no extra validation after restore. Pass `true` only when an explicit extra online validation is desired.
+
+With `emitFrontendEvents` enabled, use a separate subscription to follow
+later changes. Await `watchPro(render)` and call the returned unsubscribe
+function when the view closes.
+
+```typescript
+import { stateHasEntitlement, subscribeState } from '@licenseseat/tauri-plugin';
+
+export function watchPro(render: (enabled: boolean) => void) {
+  return subscribeState(
+    ({ state }) => render(state.isValid && stateHasEntitlement(state, 'pro-features')),
+    { emitCurrent: true, onError: () => render(false) },
+  );
+}
+```
 
 `subscribeState` serializes refresh and handler delivery so slow async handlers cannot overlap or observe snapshots out of order. The native `getState()` response is itself derived from one coherent core SDK state observation, and heartbeat grant changes are included in the default refresh events. Handler/get-state failures are normalized and sent to `onError`; one failure does not kill future deliveries. Unsubscribe stops new delivery, removes every native listener, and drains the already queued work.
 
@@ -183,30 +245,15 @@ Because the underlying event bus may interleave network and background events, a
 
 ## Activation and entitlement gating
 
-```typescript
-import {
-  activateAndGetState,
-  checkEntitlement,
-  hasEntitlement,
-} from '@licenseseat/tauri-plugin';
-
-const state = await activateAndGetState(customerLicenseKey, {
-  deviceName: 'Jane’s Mac',
-});
-
-if (await hasEntitlement('cloud-sync')) {
-  enableCloudSyncUi();
-}
-
-const detail = await checkEntitlement('cloud-sync');
-// reason: 'nolicense' | 'invalidlicense' | 'notfound' | 'expired' | undefined
-```
+`hasEntitlement('pro-features')` resolves to a boolean.
+`checkEntitlement('pro-features')` returns details. Check its `active`
+field before granting access.
 
 Activation immediately establishes a trusted online grant. `activateAndGetState` performs no additional validation request — the activation response already contains the validated grant — and simply returns one `getState()` snapshot read after the activation succeeds.
 
 Use `hasEntitlement`, `checkEntitlement`, `getEntitlements`, or the entitlement fields in `getState`. Do not gate from `getLicense` or raw `validation.license.activeEntitlements`; diagnostic data can exist while the process is pending/untrusted.
 
-The online `updates` entitlement can include `minimumVersion` (inclusive)
+**0.7.0 workspace only.** The online `updates` entitlement can include `minimumVersion` (inclusive)
 and `belowVersion` (exclusive) in renderer responses. Either may be absent.
 Configure `softwareVersion` at startup so the server can decide coverage
 even with telemetry off. Continue gating access on the trusted SDK status.
@@ -269,17 +316,11 @@ The bridge handles Tokio broadcast lag by warning and continuing rather than ter
 Every command rejects with a normalized `LicenseSeatPluginError`:
 
 ```typescript
-import {
-  activate,
-  normalizeError,
-  type LicenseSeatPluginError,
-} from '@licenseseat/tauri-plugin';
+import { normalizeError } from '@licenseseat/tauri-plugin';
 
-try {
-  await activate(customerLicenseKey);
-} catch (cause) {
-  const error: LicenseSeatPluginError = normalizeError(cause);
-  console.error(error.code, error.message, error.status, error.cause);
+export function reportLicenseError(cause: unknown) {
+  const error = normalizeError(cause);
+  console.error('License request failed', error.code, error.status);
 }
 ```
 
@@ -290,6 +331,8 @@ Normalization handles Error objects, strings, structured objects, nested Tauri p
 `getAdminSnapshot` is diagnostic and non-authoritative. It includes redacted configuration, runtime scheduling/connectivity information, cached state/artifacts, signing-key metadata, trusted-license source, and cache paths. It never returns the configured API key or signing private material; nevertheless, restrict `licenseseat:diagnostics` because the snapshot can contain customer license/artifact data and filesystem paths.
 
 ## Build and verify
+
+For the 0.7.0 workspace, use Node 22 for the guest tests.
 
 ```bash
 # Rust side, from the workspace root
