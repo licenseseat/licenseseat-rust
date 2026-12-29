@@ -163,6 +163,18 @@ struct OperationGuard<'a> {
     id: u64,
 }
 
+/// What started the support tasks. It decides when the offline refresh loop
+/// makes its first request. See `initial_refresh_delay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshStart {
+    /// A new activation, which runs its own initial sync.
+    Activation,
+    /// `restore_license`, for a license it has just restored.
+    Restore,
+    /// The host, or a network failure that needs the support tasks.
+    Other,
+}
+
 impl<'a> OperationGuard<'a> {
     fn new(slot: &'a AtomicU64, id: u64) -> Self {
         Self { slot, id }
@@ -538,7 +550,7 @@ impl LicenseSeat {
                     warn!("License activation cache cleanup reported a diagnostic warning");
                 }
 
-                self.start_background_tasks();
+                self.start_background_tasks_as(RefreshStart::Activation);
 
                 #[cfg(feature = "offline")]
                 {
@@ -875,7 +887,7 @@ impl LicenseSeat {
                 // state. This includes a reachable-but-rate-limited API, not
                 // just transport and 5xx failures.
                 if should_fallback_offline && stateful {
-                    self.start_support_tasks();
+                    self.start_support_tasks(RefreshStart::Other);
                 }
 
                 // Try offline fallback for retryable availability failures.
@@ -1329,7 +1341,7 @@ impl LicenseSeat {
                     }
                 }
                 if e.is_network_error() && stateful {
-                    self.start_support_tasks();
+                    self.start_support_tasks(RefreshStart::Other);
                 }
                 self.emit(Event::with_error(EventKind::HeartbeatError, e.to_string()));
                 Err(e)
@@ -1720,9 +1732,12 @@ impl LicenseSeat {
         }
 
         if should_start_background_tasks {
-            self.start_background_tasks();
+            // Unlike an activation, a restore has no initial offline sync of
+            // its own. Tell the refresh loop, so it can fetch an artifact that
+            // was never saved instead of waiting one whole interval for it.
+            self.start_background_tasks_as(RefreshStart::Restore);
         } else if should_start_support_tasks {
-            self.start_support_tasks();
+            self.start_support_tasks(RefreshStart::Other);
         }
 
         // Return the state that actually survived response binding and the
@@ -1759,7 +1774,7 @@ impl LicenseSeat {
             Err(error) => {
                 self.set_last_health_error(Some(error.to_string()));
                 if error.is_network_error() {
-                    self.start_support_tasks();
+                    self.start_support_tasks(RefreshStart::Other);
                 }
                 Err(error)
             }
@@ -1973,6 +1988,10 @@ impl LicenseSeat {
     /// This is called automatically after activation or a successful
     /// [`Self::restore_license`]. A raw cached record never starts networking.
     pub fn start_background_tasks(&self) {
+        self.start_background_tasks_as(RefreshStart::Other);
+    }
+
+    fn start_background_tasks_as(&self, start: RefreshStart) {
         let Some(license) = self.current_license() else {
             debug!("No active license, skipping background task startup");
             return;
@@ -1980,7 +1999,7 @@ impl LicenseSeat {
 
         self.start_auto_validation(&license.license_key);
         self.start_heartbeat(&license.license_key);
-        self.start_support_tasks();
+        self.start_support_tasks(start);
     }
 
     /// Start periodic auto-validation for the given license.
@@ -2295,7 +2314,8 @@ impl LicenseSeat {
         self.stop_support_tasks();
     }
 
-    fn start_support_tasks(&self) {
+    #[cfg_attr(not(feature = "offline"), allow(unused_variables))]
+    fn start_support_tasks(&self, start: RefreshStart) {
         let network_recheck_interval = self.inner.config.network_recheck_interval;
         #[cfg(feature = "offline")]
         let refresh_interval = self.inner.config.offline_token_refresh_interval;
@@ -2382,6 +2402,7 @@ impl LicenseSeat {
                                 weak_clone,
                                 refresh_interval,
                                 generation,
+                                start,
                                 cancel,
                             )
                             .await;
@@ -2569,14 +2590,30 @@ impl LicenseSeat {
 
     /// Count time spent closed towards the first refresh. Cached timestamps
     /// only affect scheduling, never authorization or signature verification.
+    ///
+    /// After a restore that was accepted online and found no saved artifact,
+    /// the first refresh is due now. Waiting one interval, 72 hours by
+    /// default, meant an app that is reopened but never stays open that long
+    /// went without an offline grant for good, and the next start without a
+    /// network had nothing to restore from. It is one attempt: a failure is
+    /// retried at the next interval or the next start, like any overdue
+    /// refresh.
     #[cfg(feature = "offline")]
-    fn initial_refresh_delay(&self, interval: Duration) -> Duration {
+    fn initial_refresh_delay(&self, interval: Duration, start: RefreshStart) -> Duration {
         if interval.is_zero()
             || !matches!(
                 self.state_snapshot().trusted_source,
                 Some(TrustedLicenseSource::OnlineResponse)
             )
         {
+            return interval;
+        }
+        if start == RefreshStart::Activation {
+            // A new activation owns a separate, cancellable initial sync, and
+            // what that sync saves is new. It can land before this loop takes
+            // its first decision. Judging it by its dates then sent a second
+            // checkout at once whenever it looked overdue, as it does when the
+            // server clock is a second ahead of this one.
             return interval;
         }
         let (issued, expires) = if let Some(file) = self.inner.cache.get_machine_file() {
@@ -2595,8 +2632,11 @@ impl LicenseSeat {
             .filter(|_| self.inner.config.enable_legacy_offline_tokens)
         {
             (token.token.iat, token.token.exp)
+        } else if start == RefreshStart::Restore {
+            // Nothing is saved and no initial sync is on its way: a restore
+            // never starts one.
+            return Duration::ZERO;
         } else {
-            // A new activation owns a separate, cancellable initial sync.
             return interval;
         };
         let now = Utc::now().timestamp();
@@ -2618,11 +2658,12 @@ impl LicenseSeat {
         weak: Weak<LicenseSeatInner>,
         interval: Duration,
         generation: u64,
+        start: RefreshStart,
         mut cancel: watch::Receiver<()>,
     ) {
         debug!("Offline refresh loop started with interval {:?}", interval);
         let mut delay = weak.upgrade().map_or(interval, |inner| {
-            Self { inner }.initial_refresh_delay(interval)
+            Self { inner }.initial_refresh_delay(interval, start)
         });
         loop {
             tokio::select! {
@@ -2647,7 +2688,16 @@ impl LicenseSeat {
             }
 
             debug!("Refreshing offline assets");
-            if let Err(e) = sdk.sync_offline_assets().await {
+            // A stopped loop drops the checkout it has in flight, as the
+            // activation sync does. A first refresh can now be due the moment
+            // the tasks start, so a stop may arrive while it is still out, and
+            // its answer must not be saved by a task that is no longer current.
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.changed() => break,
+                outcome = sdk.sync_offline_assets() => outcome,
+            };
+            if let Err(e) = outcome {
                 warn!("Offline asset refresh error: {}", e.redacted_log_summary());
             }
         }
@@ -6247,10 +6297,256 @@ mod runtime_state_tests {
 #[cfg(all(test, feature = "offline"))]
 mod activation_sync_tests {
     use super::runtime_state_tests::license_with_entitlements;
-    use super::{Config, EventKind, LicenseSeat};
+    use super::{Config, EventKind, LicenseSeat, RefreshStart, TrustedLicenseSource};
+    use crate::models::{License, MachineFile, OfflineTokenResponse};
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const INTERVAL: Duration = Duration::from_secs(72 * 3600);
+    const HOUR: Duration = Duration::from_secs(3600);
+    const EVERY_START: [RefreshStart; 3] = [
+        RefreshStart::Activation,
+        RefreshStart::Restore,
+        RefreshStart::Other,
+    ];
+
+    /// An SDK with a cached license and nothing else saved. It never reaches
+    /// the network: these tests read the scheduling decision directly.
+    fn sdk_with_cached_license(
+        storage: &tempfile::TempDir,
+        legacy_tokens: bool,
+    ) -> (LicenseSeat, License) {
+        let mut config = Config::new("test-api-key", "test-product");
+        config.api_base_url = "http://127.0.0.1:9".into();
+        config.storage_path = Some(storage.path().into());
+        config.device_identifier = Some("device-123".into());
+        config.auto_validate_interval = Duration::ZERO;
+        config.heartbeat_interval = Duration::ZERO;
+        config.network_recheck_interval = Duration::ZERO;
+        config.offline_token_refresh_interval = INTERVAL;
+        config.enable_legacy_offline_tokens = legacy_tokens;
+        let mut license = license_with_entitlements(&[]);
+        license.device_id = "device-123".into();
+        let sdk = LicenseSeat::try_new(config).unwrap();
+        sdk.inner.cache.set_license(&license).unwrap();
+        (sdk, license)
+    }
+
+    fn machine_file_issued(
+        issued: chrono::DateTime<chrono::Utc>,
+        lifetime: chrono::Duration,
+    ) -> MachineFile {
+        MachineFile {
+            license_key: "KEY".into(),
+            fingerprint: "device-123".into(),
+            issued_at: Some(issued),
+            expires_at: Some(issued + lifetime),
+            ..Default::default()
+        }
+    }
+
+    /// The real failure: an app restarts with a cached license and no saved
+    /// offline artifact, and the API accepts the restore. The refresh loop used
+    /// to wait one whole interval, 72 hours by default, so an app that is never
+    /// open that long never fetched one. Every other way the loop can start
+    /// with nothing saved keeps waiting.
+    #[test]
+    fn only_a_restore_accepted_online_fetches_a_missing_artifact_at_once() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+
+        // A cached record this process has not validated is not a grant.
+        for start in EVERY_START {
+            assert_eq!(sdk.initial_refresh_delay(INTERVAL, start), INTERVAL);
+        }
+
+        // Restored from a signed artifact while offline, or into a denial.
+        for source in [
+            TrustedLicenseSource::SignedOfflineArtifact,
+            TrustedLicenseSource::FailClosedDenial,
+        ] {
+            sdk.set_runtime_license_state(license.clone(), source);
+            assert_eq!(
+                sdk.initial_refresh_delay(INTERVAL, RefreshStart::Restore),
+                INTERVAL,
+                "{source:?} is not an online grant"
+            );
+        }
+
+        sdk.set_runtime_license_state(license, TrustedLicenseSource::OnlineResponse);
+        assert_eq!(
+            sdk.initial_refresh_delay(INTERVAL, RefreshStart::Restore),
+            Duration::ZERO
+        );
+        // An activation runs its own initial sync. A host restarting the tasks
+        // and a network failure start the loop as well, and are not a restore.
+        for start in [RefreshStart::Activation, RefreshStart::Other] {
+            assert_eq!(sdk.initial_refresh_delay(INTERVAL, start), INTERVAL);
+        }
+    }
+
+    /// A saved artifact is scheduled from its own dates, exactly as before,
+    /// whether a restore started the loop or anything else but an activation.
+    #[test]
+    fn a_saved_artifact_keeps_its_own_refresh_schedule() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        sdk.set_runtime_license_state(license, TrustedLicenseSource::OnlineResponse);
+        let now = chrono::Utc::now();
+        let save = |file: MachineFile| sdk.inner.cache.set_machine_file(&file).unwrap();
+
+        for start in [RefreshStart::Restore, RefreshStart::Other] {
+            // Just issued, 30 days: first refresh a day after issue.
+            save(machine_file_issued(now, chrono::Duration::days(30)));
+            let delay = sdk.initial_refresh_delay(INTERVAL, start);
+            assert!(delay > 23 * HOUR && delay <= 24 * HOUR, "{delay:?}");
+
+            // Just issued, three hours: a third of the lifetime.
+            save(machine_file_issued(now, chrono::Duration::hours(3)));
+            let delay = sdk.initial_refresh_delay(INTERVAL, start);
+            assert!(
+                delay > HOUR - Duration::from_secs(60) && delay <= HOUR,
+                "{delay:?}"
+            );
+
+            // Issued two days ago: overdue, including the time spent closed.
+            save(machine_file_issued(
+                now - chrono::Duration::hours(48),
+                chrono::Duration::days(30),
+            ));
+            assert_eq!(sdk.initial_refresh_delay(INTERVAL, start), Duration::ZERO);
+        }
+    }
+
+    /// The initial sync of a new activation can save its artifact before the
+    /// refresh loop takes its first decision. The loop used to judge that
+    /// artifact by its dates, and sent a second checkout at once whenever it
+    /// looked overdue: issued a second ahead of this clock, or carrying an old
+    /// issue date. What an activation has just fetched is never overdue.
+    #[test]
+    fn an_activation_never_refreshes_what_its_own_sync_has_just_saved() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        sdk.set_runtime_license_state(license, TrustedLicenseSource::OnlineResponse);
+        let now = chrono::Utc::now();
+
+        for issued in [
+            now + chrono::Duration::seconds(2),
+            now - chrono::Duration::days(700),
+        ] {
+            sdk.inner
+                .cache
+                .set_machine_file(&machine_file_issued(issued, chrono::Duration::days(30)))
+                .unwrap();
+            assert_eq!(
+                sdk.initial_refresh_delay(INTERVAL, RefreshStart::Activation),
+                INTERVAL
+            );
+            // The same artifact found by a restart is refreshed, as before.
+            assert_eq!(
+                sdk.initial_refresh_delay(INTERVAL, RefreshStart::Restore),
+                Duration::ZERO
+            );
+        }
+    }
+
+    /// A saved legacy token is an artifact only for a host that enabled legacy
+    /// tokens. For every other host it does not stand in for a machine file.
+    #[test]
+    fn a_saved_legacy_token_counts_only_when_legacy_tokens_are_enabled() {
+        let now = chrono::Utc::now().timestamp();
+        let token: OfflineTokenResponse = serde_json::from_value(serde_json::json!({
+            "object": "offline_token",
+            "token": {
+                "schema_version": 1, "license_key": "KEY", "product_slug": "test-product",
+                "plan_key": "pro", "mode": "hardware_locked", "fingerprint": "device-123",
+                "iat": now, "exp": now + 30 * 86_400, "nbf": now, "kid": "key-1",
+                "entitlements": []
+            },
+            "signature": { "algorithm": "Ed25519", "key_id": "key-1", "value": "AA==" },
+            "canonical": "{}"
+        }))
+        .unwrap();
+
+        for legacy_tokens in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let (sdk, license) = sdk_with_cached_license(&storage, legacy_tokens);
+            sdk.set_runtime_license_state(license, TrustedLicenseSource::OnlineResponse);
+            sdk.inner.cache.set_offline_token(&token).unwrap();
+
+            let after_restore = sdk.initial_refresh_delay(INTERVAL, RefreshStart::Restore);
+            let otherwise = sdk.initial_refresh_delay(INTERVAL, RefreshStart::Other);
+            if legacy_tokens {
+                assert!(after_restore > 23 * HOUR && after_restore <= 24 * HOUR);
+                assert!(otherwise > 23 * HOUR && otherwise <= 24 * HOUR);
+            } else {
+                assert_eq!(after_restore, Duration::ZERO);
+                assert_eq!(otherwise, INTERVAL);
+            }
+        }
+    }
+
+    /// Control for the fetch after a restore: a restart that already holds a
+    /// recently issued artifact is accepted online and sends no checkout.
+    #[tokio::test]
+    async fn online_restore_with_a_fresh_saved_artifact_sends_no_checkout() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = Config::new("test-api-key", "test-product");
+        config.api_base_url = server.uri();
+        config.storage_path = Some(storage.path().into());
+        config.device_identifier = Some("device-123".into());
+        config.auto_validate_interval = Duration::ZERO;
+        config.heartbeat_interval = Duration::ZERO;
+        config.network_recheck_interval = Duration::ZERO;
+        config.offline_token_refresh_interval = INTERVAL;
+        config.max_retries = 0;
+        config.telemetry_enabled = false;
+        let mut license = license_with_entitlements(&[]);
+        license.device_id = "device-123".into();
+        let mut response = serde_json::json!(license.validation.as_ref().unwrap());
+        response["activation"] = serde_json::json!({
+            "object": "activation", "id": "act_1", "device_id": "device-123",
+            "license_key": "KEY", "activated_at": license.activated_at,
+        });
+        Mock::given(method("POST"))
+            .and(path("/products/test-product/licenses/validate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/products/test-product/licenses/machine-file"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(0)
+            .mount(&server)
+            .await;
+        {
+            let sdk = LicenseSeat::try_new(config.clone()).unwrap();
+            sdk.inner.cache.set_license(&license).unwrap();
+            sdk.inner
+                .cache
+                .set_machine_file(&machine_file_issued(
+                    chrono::Utc::now(),
+                    chrono::Duration::days(30),
+                ))
+                .unwrap();
+        }
+
+        let sdk = LicenseSeat::try_new(config).unwrap();
+        let restored = sdk.restore_license().await;
+        assert!(restored.restored, "{:?}", restored.error);
+        assert_eq!(
+            sdk.state_snapshot().trusted_source,
+            Some(TrustedLicenseSource::OnlineResponse)
+        );
+        // The same wait in which a restore with nothing saved, or with an old
+        // grant (next test), has long sent its checkout.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        sdk.stop_background_tasks();
+        server.verify().await;
+    }
 
     #[tokio::test]
     async fn restart_refreshes_an_old_grant_without_waiting_another_72_hours() {
@@ -6303,7 +6599,7 @@ mod activation_sync_tests {
             sdk.inner.cache.set_machine_file(&file).unwrap();
             // The cache alone must never trigger network activity.
             assert_eq!(
-                sdk.initial_refresh_delay(Duration::from_secs(120)),
+                sdk.initial_refresh_delay(Duration::from_secs(120), RefreshStart::Restore),
                 Duration::from_secs(120)
             );
         }
@@ -6322,15 +6618,19 @@ mod activation_sync_tests {
         file.issued_at = Some(now);
         sdk.inner.cache.set_machine_file(&file).unwrap();
         assert!(
-            sdk.initial_refresh_delay(Duration::from_secs(72 * 3600))
+            sdk.initial_refresh_delay(Duration::from_secs(72 * 3600), RefreshStart::Restore)
                 > Duration::from_secs(23 * 3600)
         );
         file.expires_at = Some(now + chrono::Duration::hours(3));
         sdk.inner.cache.set_machine_file(&file).unwrap();
         assert!(
-            sdk.initial_refresh_delay(Duration::from_secs(72 * 3600)) <= Duration::from_secs(3600)
+            sdk.initial_refresh_delay(Duration::from_secs(72 * 3600), RefreshStart::Restore)
+                <= Duration::from_secs(3600)
         );
-        assert_eq!(sdk.initial_refresh_delay(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            sdk.initial_refresh_delay(Duration::ZERO, RefreshStart::Restore),
+            Duration::ZERO
+        );
     }
 
     #[tokio::test]

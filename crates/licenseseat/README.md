@@ -4,18 +4,18 @@ Async Rust SDK for LicenseSeat. It supports online license lifecycle operations,
 
 ## Install
 
-Use the [0.7.1 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.1)
+Use the [0.7.2 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.2)
 from GitHub. Commit the generated `Cargo.lock` so later builds resolve the
 same revision.
 
 ```toml
 [dependencies]
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1" }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.2" }
 ```
 
 crates.io is an optional source for the same version. Check it first with
-`cargo info --registry crates-io licenseseat@0.7.1`. If the command succeeds
-and reports 0.7.1, `licenseseat = "0.7.1"` is equivalent. If it fails, keep
+`cargo info --registry crates-io licenseseat@0.7.2`. If the command succeeds
+and reports 0.7.2, `licenseseat = "0.7.2"` is equivalent. If it fails, keep
 the GitHub entry. A Tauri application takes the core through
 `tauri-plugin-licenseseat` and needs no separate entry.
 
@@ -24,7 +24,7 @@ Default features are `rustls` and `offline`. Rust 1.85 or newer is required.
 ```toml
 # To switch to system TLS, replace the licenseseat entry above.
 [dependencies]
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1", default-features = false, features = ["native-tls", "offline"] }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.2", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 Remote endpoints require HTTPS and a TLS feature. A build with neither `rustls` nor `native-tls` is useful only for loopback HTTP tests. Plain HTTP and disabled certificate validation are rejected for non-loopback hosts.
@@ -165,9 +165,14 @@ installation and can consume one seat. Removing the temporary directory
 does not release that seat.
 
 The example waits for `OfflineAssetsRefreshed` before it closes the
-online client. Restoring a
-cached activation with `restore_license()` starts periodic refresh after a
-successful online validation. The first check counts time since issuance,
+online client. A successful online `restore_license()` also starts the refresh
+worker when the refresh interval is positive. If no offline grant was saved,
+the worker requests one immediately in the background. Subscribe before
+restore and keep the client alive until the refresh completes. If the
+request fails, handle the error before going offline. An explicit
+`sync_offline_assets()` can retry a failed checkout.
+
+For an existing grant, the first check counts time since issuance,
 including time the app was closed. It runs when the grant is one-third
 through its lifetime, after 24 hours, or at the configured interval,
 whichever comes first. The lifetime includes any shorter `max_offline_days`

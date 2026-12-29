@@ -20,26 +20,26 @@ The native plugin and the JavaScript guest are released as a pair under one
 version. Use the same version of both and keep both lockfiles. Run these
 commands from the Tauri app root, beside `src-tauri/`.
 
-### Release pair (0.7.1)
+### Release pair (0.7.2)
 
 Install both halves from the
-[0.7.1 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.1)
-on GitHub. The Rust side resolves the fixed `v0.7.1` tag. The guest is the
-release asset `licenseseat-tauri-plugin-0.7.1.tgz`, verified against its
+[0.7.2 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.2)
+on GitHub. The Rust side resolves the fixed `v0.7.2` tag. The guest is the
+release asset `licenseseat-tauri-plugin-0.7.2.tgz`, verified against its
 `.sha256` file before installation.
 
 ```bash
-(cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.1)
+(cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.2)
 
 mkdir -p vendor && cd vendor
-curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz
-curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz.sha256
-sha256sum -c licenseseat-tauri-plugin-0.7.1.tgz.sha256 && cd .. &&
-  npm install ./vendor/licenseseat-tauri-plugin-0.7.1.tgz
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.2/licenseseat-tauri-plugin-0.7.2.tgz
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.2/licenseseat-tauri-plugin-0.7.2.tgz.sha256
+sha256sum -c licenseseat-tauri-plugin-0.7.2.tgz.sha256 && cd .. &&
+  npm install ./vendor/licenseseat-tauri-plugin-0.7.2.tgz
 ```
 
 The guest is installed only after the checksum command prints
-`licenseseat-tauri-plugin-0.7.1.tgz: OK`. On macOS use `shasum -a 256 -c`.
+`licenseseat-tauri-plugin-0.7.2.tgz: OK`. On macOS use `shasum -a 256 -c`.
 On Windows compare the `Get-FileHash` result with the `.sha256` file
 before running `npm install`.
 Keep the verified tarball in the project. `package.json` refers to it by
@@ -52,31 +52,31 @@ dependency from another source.
 ### Registries
 
 crates.io and npm are optional sources for the same pair. Check both first.
-A command that fails means that registry does not serve 0.7.1.
+A command that fails means that registry does not serve 0.7.2.
 
 ```bash
-cargo info --registry crates-io tauri-plugin-licenseseat@0.7.1
-npm view @licenseseat/tauri-plugin@0.7.1 version
+cargo info --registry crates-io tauri-plugin-licenseseat@0.7.2
+npm view @licenseseat/tauri-plugin@0.7.2 version
 ```
 
-Only when both succeed and report 0.7.1, the registry commands install the
+Only when both succeed and report 0.7.2, the registry commands install the
 same pair. Otherwise use the release pair above.
 
 ```bash
-(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.7.1)
-npm install --save-exact @licenseseat/tauri-plugin@0.7.1
+(cd src-tauri && cargo add tauri-plugin-licenseseat@=0.7.2)
+npm install --save-exact @licenseseat/tauri-plugin@0.7.2
 ```
 
 ### Build from source
 
 To build both halves yourself, use a checkout of `licenseseat-rust` at
-`v0.7.1` beside your app directory. Run the following from the app root
+`v0.7.2` beside your app directory. Run the following from the app root
 instead of the commands above.
 
 ```bash
 (cd src-tauri && cargo add --path ../../licenseseat-rust/crates/tauri-plugin-licenseseat)
 (cd ../licenseseat-rust/crates/tauri-plugin-licenseseat && npm ci && npm pack)
-npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.1.tgz
+npm install ../licenseseat-rust/crates/tauri-plugin-licenseseat/licenseseat-tauri-plugin-0.7.2.tgz
 ```
 
 Keep the checkout and packed guest at those paths for clean installs.
@@ -257,6 +257,13 @@ export async function activatePro(licenseKey: string) {
   return hasPro(await activateAndGetState(licenseKey));
 }
 ```
+
+With offline refresh enabled, an online restore that succeeds without a
+saved offline grant schedules a download immediately. The native plugin
+can start restoring before the webview subscribes. Check the saved grant
+before going offline. If the download failed, `syncOfflineAssets()` can
+retry with the `licenseseat:offline-management` permission. Avoid calling
+it unconditionally on launch or after activation.
 
 `bootstrapState()` attempts native restore and then reads the latest state.
 It catches restore errors, so a missing `state.license` does not prove a first

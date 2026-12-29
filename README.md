@@ -24,7 +24,7 @@ is server authority and must never ship in an application.
 
 ### Rust
 
-Use the [0.7.1 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.1)
+Use the [0.7.2 release](https://github.com/licenseseat/licenseseat-rust/releases/tag/v0.7.2)
 from GitHub. Commit the generated `Cargo.lock` so later builds resolve the
 same revision. See [Registry installs](#registry-installs) before using
 crates.io or npm instead.
@@ -37,7 +37,7 @@ In a desktop app, get the key from the activation form instead.
 
 ```toml
 [dependencies]
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1" }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -88,21 +88,21 @@ Use `LicenseSeat::try_new` in production so invalid configuration or unavailable
 ### Tauri 2
 
 The native plugin and the frontend guest are a pair. Install both halves
-of 0.7.1 from the same GitHub release and commit both lockfiles. Run these
+of 0.7.2 from the same GitHub release and commit both lockfiles. Run these
 commands from the application root, beside `src-tauri/`.
 
 ```bash
-(cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.1)
+(cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.2)
 
 mkdir -p vendor && cd vendor
-curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz
-curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz.sha256
-sha256sum -c licenseseat-tauri-plugin-0.7.1.tgz.sha256 && cd .. &&
-  npm install ./vendor/licenseseat-tauri-plugin-0.7.1.tgz
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.2/licenseseat-tauri-plugin-0.7.2.tgz
+curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.2/licenseseat-tauri-plugin-0.7.2.tgz.sha256
+sha256sum -c licenseseat-tauri-plugin-0.7.2.tgz.sha256 && cd .. &&
+  npm install ./vendor/licenseseat-tauri-plugin-0.7.2.tgz
 ```
 
 The guest is installed only after the checksum command prints
-`licenseseat-tauri-plugin-0.7.1.tgz: OK`. On macOS use `shasum -a 256 -c`.
+`licenseseat-tauri-plugin-0.7.2.tgz: OK`. On macOS use `shasum -a 256 -c`.
 Keep the verified tarball in the project. `package.json` refers to it by
 path and `package-lock.json` pins its hash. The plugin includes the matching
 core SDK as `tauri_plugin_licenseseat::licenseseat`.
@@ -177,20 +177,20 @@ a paid feature. You can also use `subscribeState()` to update the UI.
 
 ### Registry installs
 
-The GitHub release is the reference source for 0.7.1. crates.io and npm are
+The GitHub release is the reference source for 0.7.2. crates.io and npm are
 optional sources for the same version. Check each one before relying on it.
-A command that fails means that registry does not serve 0.7.1.
+A command that fails means that registry does not serve 0.7.2.
 
 ```bash
-cargo info --registry crates-io licenseseat@0.7.1
-cargo info --registry crates-io tauri-plugin-licenseseat@0.7.1
-npm view @licenseseat/tauri-plugin@0.7.1 version
+cargo info --registry crates-io licenseseat@0.7.2
+cargo info --registry crates-io tauri-plugin-licenseseat@0.7.2
+npm view @licenseseat/tauri-plugin@0.7.2 version
 ```
 
-For each check that succeeds and reports 0.7.1, the registry form is
-`licenseseat = "0.7.1"` in `Cargo.toml`,
-`cargo add tauri-plugin-licenseseat@=0.7.1` and
-`npm install --save-exact @licenseseat/tauri-plugin@0.7.1`. Otherwise keep
+For each check that succeeds and reports 0.7.2, the registry form is
+`licenseseat = "0.7.2"` in `Cargo.toml`,
+`cargo add tauri-plugin-licenseseat@=0.7.2` and
+`npm install --save-exact @licenseseat/tauri-plugin@0.7.2`. Otherwise keep
 the GitHub install. In one application, take the core and the plugin from the
 same source. A registry core beside a GitHub plugin builds two separate
 copies of the SDK.
@@ -248,6 +248,11 @@ A key fetched from the API can verify artifacts during the current online proces
 
 The verifier enforces the signed issue/not-before/expiry window, optional license expiry, fingerprint, product, activation, algorithm, schema, entitlement expiry, maximum clock skew, and optional `max_offline_days` age cap. A monotonic last-seen watermark detects meaningful clock rollback. An online denial always outranks an older signed grant.
 
+When offline refresh is enabled, a successful online restore immediately
+requests a missing offline grant in the background. Keep the client alive
+until `OfflineAssetsRefreshed` before testing a disconnected restart. An
+online validation alone does not confirm that an offline grant was saved.
+
 After an online restore, the first refresh accounts for time since the cached
 grant was issued. A grant older than a day, a third of its effective lifetime,
 or the configured interval (whichever comes first) is refreshed immediately.
@@ -284,7 +289,7 @@ supported authorization-state rollback path.
 To use system TLS, replace the `licenseseat` entry under `[dependencies]` in the quick start.
 
 ```toml
-licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.1", default-features = false, features = ["native-tls", "offline"] }
+licenseseat = { git = "https://github.com/licenseseat/licenseseat-rust.git", tag = "v0.7.2", default-features = false, features = ["native-tls", "offline"] }
 ```
 
 ## Tauri capability boundary

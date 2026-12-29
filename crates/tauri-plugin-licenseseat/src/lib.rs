@@ -13,17 +13,17 @@
 //! ## Installation
 //!
 //! The native plugin and the frontend guest are released as a pair under one
-//! version. From a Tauri 2 app root, install both halves of 0.7.1 from the
+//! version. From a Tauri 2 app root, install both halves of 0.7.2 from the
 //! GitHub release. The guest is installed only after its checksum verifies.
 //! Keep the verified tarball in the project.
 //!
 //! ```bash
-//! (cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.1)
+//! (cd src-tauri && cargo add tauri-plugin-licenseseat --git https://github.com/licenseseat/licenseseat-rust.git --tag v0.7.2)
 //! mkdir -p vendor && cd vendor
-//! curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz
-//! curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.1/licenseseat-tauri-plugin-0.7.1.tgz.sha256
-//! sha256sum -c licenseseat-tauri-plugin-0.7.1.tgz.sha256 && cd .. &&
-//!   npm install ./vendor/licenseseat-tauri-plugin-0.7.1.tgz
+//! curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.2/licenseseat-tauri-plugin-0.7.2.tgz
+//! curl -fLO https://github.com/licenseseat/licenseseat-rust/releases/download/v0.7.2/licenseseat-tauri-plugin-0.7.2.tgz.sha256
+//! sha256sum -c licenseseat-tauri-plugin-0.7.2.tgz.sha256 && cd .. &&
+//!   npm install ./vendor/licenseseat-tauri-plugin-0.7.2.tgz
 //! ```
 //!
 //! crates.io and npm are optional sources for the same pair. Before using

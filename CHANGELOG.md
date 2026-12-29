@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-29
+
+### Fixed
+
+- When offline refresh is enabled and no offline grant was saved, a successful
+  online restore now requests one immediately in the background. Previously,
+  apps that closed before the first timer fired could miss the download on
+  every launch. The default interval is 72 hours.
+- A new activation now avoids requesting the file twice when the first
+  download completes before the refresh worker starts and the local clock
+  makes that file look overdue.
+- Restoring an existing grant keeps its age-based schedule. Setting the
+  interval to zero still disables automatic refresh after restore.
+
+### Upgrading
+
+Use the `v0.7.2` tag for both crates. For Tauri, pair the plugin with
+`licenseseat-tauri-plugin-0.7.2.tgz` from the same GitHub release.
+The public API is unchanged.
+
 ## [0.7.1] - 2026-12-28
 
 Documentation and packaging release. Library code is unchanged from 0.7.0
