@@ -10,18 +10,27 @@
 //! runs its own initial sync. Every test uses the default 72 hour interval
 //! unless it says otherwise, a mock API on loopback, and the signed
 //! cross-language fixture.
+//!
+//! The same holds when the API is out of reach at the start and comes back
+//! while the app is still running, whether the app restores again or the SDK's
+//! own recovery check finds the API first. The last section covers that.
 
 #![cfg(feature = "offline")]
 
 mod common;
 
-use common::{activation_responder, invalid_validation_responder, validation_responder};
+use common::{
+    activation_responder, heartbeat_responder, invalid_validation_responder, validation_responder,
+};
+use licenseseat::OfflineFallbackMode;
 use licenseseat::{Config, Event, EventKind, LicenseSeat, LicenseStatus};
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
-use wiremock::matchers::{method, path_regex};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// How long a test waits before it counts requests that must not have been
 /// sent. A refresh loop with something to send sends it within milliseconds
@@ -521,4 +530,601 @@ async fn resetting_drops_a_fetch_that_is_still_in_flight() {
     assert!(sdk.current_machine_file().is_none());
     assert!(sdk.current_license().is_none());
     assert_eq!(requests_to(&server, "machine-file").await, 1);
+}
+
+// ============================================================================
+// The API comes back while the app is still running
+// ============================================================================
+
+/// How often the recovery check runs in the tests that turn it on. The default
+/// is 30 seconds.
+const RECHECK: Duration = Duration::from_millis(100);
+
+/// A mock API the test can take out of service and bring back. While it is
+/// out, the license routes and the health check answer `outage`.
+struct Api {
+    server: MockServer,
+    in_service: Arc<AtomicBool>,
+}
+
+/// What a route answers: `response` in service, `outage` out of it.
+struct InService<R> {
+    in_service: Arc<AtomicBool>,
+    outage: u16,
+    response: R,
+}
+
+impl<R: Respond> Respond for InService<R> {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if self.in_service.load(Ordering::SeqCst) {
+            self.response.respond(request)
+        } else {
+            ResponseTemplate::new(self.outage)
+        }
+    }
+}
+
+impl Api {
+    /// An API that is out of service until `come_back`. 503 is what the SDK
+    /// treats like a network that is not there, 429 is a rate limit.
+    async fn out_of_service(
+        outage: u16,
+        validate: impl Respond + 'static,
+        machine_file: impl Respond + 'static,
+    ) -> Self {
+        let api = Self {
+            server: MockServer::start().await,
+            in_service: Arc::new(AtomicBool::new(false)),
+        };
+        let health = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "health",
+            "status": "healthy",
+            "api_version": "2026-01-01",
+            "timestamp": "2025-01-01T00:00:00Z"
+        }));
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(api.route(outage, health))
+            .mount(&api.server)
+            .await;
+        mount(&api.server, "validate", api.route(outage, validate)).await;
+        mount(&api.server, "machine-file", api.route(outage, machine_file)).await;
+        api
+    }
+
+    fn route<R: Respond>(&self, outage: u16, response: R) -> InService<R> {
+        InService {
+            in_service: self.in_service.clone(),
+            outage,
+            response,
+        }
+    }
+
+    fn come_back(&self) {
+        self.in_service.store(true, Ordering::SeqCst);
+    }
+
+    fn go_down(&self) {
+        self.in_service.store(false, Ordering::SeqCst);
+    }
+
+    async fn requests_to(&self, action: &str) -> usize {
+        requests_to(&self.server, action).await
+    }
+
+    /// Machine-file checkouts sent for `license_key`.
+    async fn checkouts_for(&self, license_key: &str) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/machine-file"))
+            .filter(|request| {
+                serde_json::from_slice::<Value>(&request.body).unwrap()["license_key"]
+                    == license_key
+            })
+            .count()
+    }
+}
+
+/// The start of every test below: the API is out of reach, the restore is not
+/// accepted, and with nothing saved there is no signed file to fall back on.
+/// Nothing is fetched, as before.
+async fn start_while_the_api_is_out_of_reach(sdk: &LicenseSeat, api: &Api) {
+    let restore = sdk.restore_license().await;
+    assert!(!restore.restored);
+    assert!(restore.error.is_some());
+    assert!(sdk.current_machine_file().is_none());
+    assert_eq!(api.requests_to("machine-file").await, 0);
+}
+
+/// The first form of the failure: the app starts with the API out of reach,
+/// and restores again once it is back. The second restore was accepted and
+/// the file was still not fetched, because the support tasks the failed start
+/// had left running were already waiting out their 72 hours.
+#[tokio::test]
+async fn a_later_restore_fetches_the_file_an_offline_start_could_not() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    // No recovery check here: only the app's own second restore brings the
+    // license back.
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    let sdk = LicenseSeat::try_new(config(&api.server.uri(), &storage, &fixture)).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    api.come_back();
+    let mut events = sdk.subscribe();
+    let restore = sdk.restore_license().await;
+    assert!(restore.restored, "{:?}", restore.error);
+    assert!(matches!(restore.status, LicenseStatus::Active { .. }));
+    wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+    assert!(sdk.current_machine_file().is_some());
+
+    // One checkout. The seat is neither released nor taken again.
+    for _ in 0..3 {
+        assert!(sdk.validate().await.unwrap().valid);
+        assert!(sdk.restore_license().await.restored);
+    }
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    assert_eq!(api.requests_to("activate").await, 0);
+    assert_eq!(api.requests_to("deactivate").await, 0);
+    sdk.stop_background_tasks();
+    drop(sdk);
+
+    // Next start, no network: the file fetched above restores the license.
+    let mut offline = config(UNREACHABLE, &storage, &fixture);
+    offline.request_timeout = Duration::from_millis(500);
+    let sdk = LicenseSeat::try_new(offline).unwrap();
+    let restore = sdk.restore_license().await;
+    assert!(restore.restored, "{:?}", restore.error);
+    assert!(matches!(restore.status, LicenseStatus::OfflineValid { .. }));
+    sdk.stop_background_tasks();
+}
+
+/// The second failure: the app does nothing more after its offline start, and
+/// the SDK's own recovery check makes the license active again. No checkout
+/// followed for the rest of the run.
+#[tokio::test]
+async fn the_recovery_check_fetches_the_file_an_offline_start_could_not() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+    assert!(sdk.current_machine_file().is_some());
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    assert_eq!(api.requests_to("activate").await, 0);
+    assert_eq!(api.requests_to("deactivate").await, 0);
+    sdk.stop_background_tasks();
+}
+
+/// The app need not restore again. A validation or a heartbeat of its own that
+/// the API accepts puts the license back on its grant as well, and the tasks
+/// the failed start left running were the only thing that could fetch.
+#[tokio::test]
+async fn a_validation_or_heartbeat_the_api_accepts_fetches_the_file_too() {
+    for way_back in ["validate", "heartbeat"] {
+        let fixture = fixture();
+        let storage = tempfile::tempdir().unwrap();
+        first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+        let api =
+            Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+        mount(
+            &api.server,
+            "heartbeat",
+            api.route(503, heartbeat_responder()),
+        )
+        .await;
+        let sdk = LicenseSeat::try_new(config(&api.server.uri(), &storage, &fixture)).unwrap();
+        start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+        api.come_back();
+        let mut events = sdk.subscribe();
+        match way_back {
+            "validate" => assert!(sdk.validate().await.unwrap().valid),
+            _ => drop(sdk.heartbeat().await.unwrap()),
+        }
+        wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+        assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+        assert!(sdk.current_machine_file().is_some());
+
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(api.requests_to("machine-file").await, 1, "after {way_back}");
+        assert_eq!(api.requests_to("activate").await, 0);
+        assert_eq!(api.requests_to("deactivate").await, 0);
+        sdk.stop_background_tasks();
+    }
+}
+
+/// The app's restores and the recovery check can all find the API in the same
+/// moment. Whichever of them is answered first, the file is fetched once.
+#[tokio::test]
+async fn simultaneous_restores_and_the_recovery_check_fetch_once() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    let mut events = sdk.subscribe();
+    api.come_back();
+    // A restore that the recovery check overtakes may report the license as
+    // still pending. What counts is that the license comes back and how many
+    // checkouts that takes.
+    let _ = tokio::join!(
+        sdk.restore_license(),
+        sdk.restore_license(),
+        sdk.restore_license()
+    );
+    wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+    assert!(sdk.restore_license().await.restored);
+    assert!(sdk.current_machine_file().is_some());
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    sdk.stop_background_tasks();
+}
+
+/// A checkout the API refuses on recovery is one request. Nothing asks again
+/// before the next interval: not validating or restoring, and not a second
+/// outage that the recovery check gets over.
+#[tokio::test]
+async fn a_recovery_whose_checkout_is_refused_asks_once() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api = Api::out_of_service(503, validation_responder(), ResponseTemplate::new(429)).await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::MachineFileFetchError).await;
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+    for _ in 0..3 {
+        assert!(sdk.validate().await.unwrap().valid);
+        assert!(sdk.restore_license().await.restored);
+    }
+
+    // A second outage. With nothing saved the license stays on the grant the
+    // API gave it, so getting over the outage brings nothing new to fetch for.
+    api.go_down();
+    assert!(sdk.validate().await.is_err());
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::ValidationSuccess).await;
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    assert!(sdk.current_machine_file().is_none());
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+    sdk.stop_background_tasks();
+}
+
+/// A rate-limited API is reachable and has granted nothing. With
+/// `OfflineFallbackMode::Always` it leaves the support tasks running, like an
+/// outage, and they must fetch nothing until a restore is accepted.
+#[tokio::test]
+async fn a_rate_limited_api_is_not_a_recovery() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api =
+        Api::out_of_service(429, validation_responder(), machine_file_response(&fixture)).await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.offline_fallback_mode = OfflineFallbackMode::Always;
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    for _ in 0..3 {
+        start_while_the_api_is_out_of_reach(&sdk, &api).await;
+    }
+    assert!(sdk.validate().await.is_err());
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("validate").await, 4);
+    assert_eq!(api.requests_to("machine-file").await, 0);
+    assert!(!matches!(sdk.status(), LicenseStatus::Active { .. }));
+
+    // The limit lifts and the app restores.
+    api.come_back();
+    let mut events = sdk.subscribe();
+    assert!(sdk.restore_license().await.restored);
+    wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    sdk.stop_background_tasks();
+}
+
+#[tokio::test]
+async fn a_recovery_the_api_denies_does_not_fetch() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api = Api::out_of_service(
+        503,
+        invalid_validation_responder(),
+        machine_file_response(&fixture),
+    )
+    .await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    // The recovery check reaches the API, and the API says no.
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::ValidationFailed).await;
+    assert!(!sdk.restore_license().await.restored);
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 0);
+    assert!(sdk.current_machine_file().is_none());
+    assert!(!matches!(sdk.status(), LicenseStatus::Active { .. }));
+    sdk.stop_background_tasks();
+}
+
+/// The API is back, and what it answers is not about this license. An answer
+/// that does not verify grants nothing, so there is nothing to fetch for.
+#[tokio::test]
+async fn a_recovery_whose_answer_does_not_verify_does_not_fetch() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let someone_elses = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "object": "validation_result",
+        "valid": true,
+        "code": null,
+        "message": null,
+        "warnings": null,
+        "license": {
+            "object": "license",
+            "key": "SOMEONE-ELSES-LICENSE",
+            "status": "active",
+            "starts_at": null,
+            "expires_at": null,
+            "mode": "hardware_locked",
+            "plan_key": "pro",
+            "seat_limit": 5,
+            "active_seats": 1,
+            "active_entitlements": [],
+            "metadata": null,
+            "product": { "slug": fixture["product_slug"], "name": "Test App" }
+        },
+        "activation": null
+    }));
+    let api = Api::out_of_service(503, someone_elses, machine_file_response(&fixture)).await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    // The recovery check gets the answer first, then the app's own restore.
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::ValidationError).await;
+    assert!(!sdk.restore_license().await.restored);
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 0);
+    assert!(sdk.current_machine_file().is_none());
+    assert!(!matches!(sdk.status(), LicenseStatus::Active { .. }));
+    sdk.stop_background_tasks();
+}
+
+#[tokio::test]
+async fn an_opted_out_app_does_not_fetch_when_the_api_comes_back() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    let mut opted_out = config(&api.server.uri(), &storage, &fixture);
+    opted_out.offline_token_refresh_interval = Duration::ZERO;
+    opted_out.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(opted_out).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    // Both ways back: the recovery check first, then the app's own restore.
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::ValidationSuccess).await;
+    assert!(sdk.restore_license().await.restored);
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 0);
+    assert!(sdk.current_machine_file().is_none());
+    sdk.stop_background_tasks();
+}
+
+/// The compatibility file was issued in 2025 and is usable until 2099.
+/// It is still valid, but past the one-day refresh deadline. A successful
+/// network recheck should refresh it exactly once, as on an online restart.
+#[tokio::test]
+async fn recovery_refreshes_an_overdue_but_still_valid_file_once() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_the_machine_file(&storage, &fixture).await;
+
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    let restore = sdk.restore_license().await;
+    assert!(restore.restored, "{:?}", restore.error);
+    assert!(matches!(restore.status, LicenseStatus::OfflineValid { .. }));
+
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::ValidationSuccess).await;
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+    wait_for_requests(&api.server, "machine-file", 1).await;
+    assert!(sdk.restore_license().await.restored);
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    sdk.stop_background_tasks();
+}
+
+/// The tasks a failed start left running are stopped by the host before the
+/// API comes back. The restore that follows starts new ones, and the file is
+/// fetched once, by those.
+#[tokio::test]
+async fn a_restore_after_the_host_stopped_the_tasks_fetches_once() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    let sdk = LicenseSeat::try_new(config(&api.server.uri(), &storage, &fixture)).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+    sdk.stop_background_tasks();
+
+    api.come_back();
+    let mut events = sdk.subscribe();
+    assert!(sdk.restore_license().await.restored);
+    wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    sdk.stop_background_tasks();
+}
+
+#[tokio::test]
+async fn stopping_the_tasks_drops_a_recovery_fetch_that_is_still_in_flight() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api = Api::out_of_service(
+        503,
+        validation_responder(),
+        machine_file_response(&fixture).set_delay(ANSWER_DELAY),
+    )
+    .await;
+    let sdk = LicenseSeat::try_new(config(&api.server.uri(), &storage, &fixture)).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    api.come_back();
+    let mut events = sdk.subscribe();
+    assert!(sdk.restore_license().await.restored);
+    wait_for_requests(&api.server, "machine-file", 1).await;
+    sdk.stop_background_tasks();
+
+    // Past the moment the answer would have arrived.
+    tokio::time::sleep(ANSWER_DELAY + Duration::from_millis(500)).await;
+    assert!(sdk.current_machine_file().is_none());
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event.kind,
+                EventKind::MachineFileFetched
+                    | EventKind::MachineFileReady
+                    | EventKind::OfflineAssetsRefreshed
+            ),
+            "a stopped refresh loop reported {:?}",
+            event.kind
+        );
+    }
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+    assert_eq!(api.requests_to("machine-file").await, 1);
+}
+
+/// The license changes while the checkout a recovery sent is still out. Its
+/// answer belongs to a license that is no longer this installation's, and the
+/// new activation fetches for itself.
+#[tokio::test]
+async fn activating_another_license_drops_a_recovery_fetch_that_is_still_in_flight() {
+    const OTHER_LICENSE: &str = "OTHER-FIXTURE-LICENSE";
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+    first_launch_saving_no_machine_file(&storage, &fixture).await;
+
+    let api = Api::out_of_service(
+        503,
+        validation_responder(),
+        machine_file_response(&fixture).set_delay(ANSWER_DELAY),
+    )
+    .await;
+    mount(&api.server, "activate", activation_responder()).await;
+    let sdk = LicenseSeat::try_new(config(&api.server.uri(), &storage, &fixture)).unwrap();
+    start_while_the_api_is_out_of_reach(&sdk, &api).await;
+
+    api.come_back();
+    assert!(sdk.restore_license().await.restored);
+    wait_for_requests(&api.server, "machine-file", 1).await;
+    sdk.activate(OTHER_LICENSE).await.unwrap();
+
+    // Past both answers. Each is the fixture's file, signed for the first
+    // license: the old checkout may not save it, and the new activation's own
+    // checkout refuses it and retries five seconds later.
+    wait_for_requests(&api.server, "machine-file", 2).await;
+    tokio::time::sleep(ANSWER_DELAY + Duration::from_millis(500)).await;
+    assert_eq!(sdk.current_license().unwrap().license_key, OTHER_LICENSE);
+    assert!(sdk.current_machine_file().is_none());
+    assert_eq!(api.checkouts_for(license_key(&fixture)).await, 1);
+    assert_eq!(api.checkouts_for(OTHER_LICENSE).await, 1);
+    sdk.stop_background_tasks();
+}
+
+/// An outage that follows a new activation is not a restore. The file the
+/// activation saved is kept and no second checkout is sent for it.
+#[tokio::test]
+async fn an_outage_after_a_fresh_activation_fetches_nothing_more() {
+    let fixture = fixture();
+    let storage = tempfile::tempdir().unwrap();
+
+    let api =
+        Api::out_of_service(503, validation_responder(), machine_file_response(&fixture)).await;
+    mount(&api.server, "activate", activation_responder()).await;
+    api.come_back();
+    let mut app = config(&api.server.uri(), &storage, &fixture);
+    app.network_recheck_interval = RECHECK;
+    let sdk = LicenseSeat::try_new(app).unwrap();
+    let mut events = sdk.subscribe();
+    sdk.activate(license_key(&fixture)).await.unwrap();
+    wait_for_event(&mut events, EventKind::OfflineAssetsRefreshed).await;
+
+    api.go_down();
+    assert!(sdk.validate().await.unwrap().offline);
+    let mut events = sdk.subscribe();
+    api.come_back();
+    wait_for_event(&mut events, EventKind::ValidationSuccess).await;
+    assert!(matches!(sdk.status(), LicenseStatus::Active { .. }));
+
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(api.requests_to("machine-file").await, 1);
+    sdk.stop_background_tasks();
 }

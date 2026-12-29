@@ -95,7 +95,12 @@ struct LicenseSeatInner {
     /// Flag to stop support/background tasks.
     background_tasks_running: AtomicBool,
     support_tasks_generation: AtomicU64,
-    support_tasks_cancel: Mutex<Option<watch::Sender<()>>>,
+    support_task_channels: Mutex<Option<SupportTaskChannels>>,
+    /// An accepted validation or heartbeat has put the license back onto an
+    /// online grant, and no refresh loop has looked at that yet. One loop
+    /// takes it, once. See `claim_regained_online_grant`.
+    #[cfg(feature = "offline")]
+    online_grant_regained: AtomicBool,
     #[cfg(feature = "offline")]
     activation_sync_cancel: Mutex<Option<watch::Sender<()>>>,
     auto_validation_running: AtomicBool,
@@ -163,8 +168,9 @@ struct OperationGuard<'a> {
     id: u64,
 }
 
-/// What started the support tasks. It decides when the offline refresh loop
-/// makes its first request. See `initial_refresh_delay`.
+/// Why the offline refresh loop is deciding when to make its next request:
+/// what started the support tasks, or what has happened to the license since.
+/// See `initial_refresh_delay`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshStart {
     /// A new activation, which runs its own initial sync.
@@ -173,6 +179,30 @@ enum RefreshStart {
     Restore,
     /// The host, or a network failure that needs the support tasks.
     Other,
+    /// The API has accepted a validation or heartbeat for a license that was
+    /// not on an online grant: one a start without a network could not
+    /// restore, or had restored from a signed file.
+    #[cfg(feature = "offline")]
+    Recovery,
+}
+
+/// The sending ends of the channels the running support tasks listen on. They
+/// are installed and removed together, under one lock, so a message reaches
+/// the tasks that are running and never ones that were stopped or replaced.
+struct SupportTaskChannels {
+    /// Stops both loops.
+    cancel: watch::Sender<()>,
+    /// Wakes the refresh loop to look at `online_grant_regained`.
+    #[cfg(feature = "offline")]
+    online_grant: watch::Sender<()>,
+}
+
+/// What one generation of support tasks runs with.
+struct SupportTaskRun {
+    generation: u64,
+    cancel: watch::Receiver<()>,
+    #[cfg(feature = "offline")]
+    online_grant: watch::Receiver<()>,
 }
 
 impl<'a> OperationGuard<'a> {
@@ -378,7 +408,9 @@ impl LicenseSeat {
             is_online: AtomicBool::new(false),
             background_tasks_running: AtomicBool::new(false),
             support_tasks_generation: AtomicU64::new(0),
-            support_tasks_cancel: Mutex::new(None),
+            support_task_channels: Mutex::new(None),
+            #[cfg(feature = "offline")]
+            online_grant_regained: AtomicBool::new(false),
             #[cfg(feature = "offline")]
             activation_sync_cancel: Mutex::new(None),
             auto_validation_running: AtomicBool::new(false),
@@ -532,6 +564,12 @@ impl LicenseSeat {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel_tx);
                     activation_sync = Some((license.identity(), cancel_rx));
+                    // That sync fetches for the new activation. A grant an
+                    // earlier license regained is not left for a refresh loop
+                    // to fetch for as well.
+                    self.inner
+                        .online_grant_regained
+                        .store(false, Ordering::SeqCst);
                 }
                 Ok((license, cache_warnings))
             })(),
@@ -747,6 +785,8 @@ impl LicenseSeat {
                                 TrustedLicenseSource::FailClosedDenial,
                             );
                         }
+                    } else if result.valid {
+                        self.set_online_grant(runtime_license);
                     } else {
                         self.set_runtime_license_state(
                             runtime_license,
@@ -1266,10 +1306,7 @@ impl LicenseSeat {
                     runtime_license.validation = Some(validation);
                     runtime_license.trusted_license = Some(response.license.clone());
                     runtime_license.last_validated = observed_at;
-                    self.set_runtime_license_state(
-                        runtime_license,
-                        TrustedLicenseSource::OnlineResponse,
-                    );
+                    self.set_online_grant(runtime_license);
                 }
                 Ok(response)
             })(),
@@ -2328,27 +2365,13 @@ impl LicenseSeat {
             return;
         }
 
-        let (cancel_tx, cancel_rx) = watch::channel(());
-        let generation = {
-            let mut guard = self
-                .inner
-                .support_tasks_cancel
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.inner.background_tasks_running.load(Ordering::SeqCst) {
-                return;
-            }
-            let generation = self
-                .inner
-                .support_tasks_generation
-                .fetch_add(1, Ordering::SeqCst)
-                + 1;
-            self.inner
-                .background_tasks_running
-                .store(true, Ordering::SeqCst);
-            *guard = Some(cancel_tx);
-            generation
+        let Some(run) = self.begin_support_tasks() else {
+            return;
         };
+        let generation = run.generation;
+        let cancel_rx = run.cancel;
+        #[cfg(feature = "offline")]
+        let online_grant_rx = run.online_grant;
 
         debug!("Starting support background tasks");
         let weak = Arc::downgrade(&self.inner);
@@ -2404,6 +2427,7 @@ impl LicenseSeat {
                                 generation,
                                 start,
                                 cancel,
+                                online_grant_rx,
                             )
                             .await;
                         }));
@@ -2428,12 +2452,46 @@ impl LicenseSeat {
         }
     }
 
+    /// Register a new generation of support tasks, unless one is running.
+    fn begin_support_tasks(&self) -> Option<SupportTaskRun> {
+        let (cancel_tx, cancel_rx) = watch::channel(());
+        #[cfg(feature = "offline")]
+        let (online_grant_tx, online_grant_rx) = watch::channel(());
+        let mut guard = self
+            .inner
+            .support_task_channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.background_tasks_running.load(Ordering::SeqCst) {
+            return None;
+        }
+        let generation = self
+            .inner
+            .support_tasks_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.inner
+            .background_tasks_running
+            .store(true, Ordering::SeqCst);
+        *guard = Some(SupportTaskChannels {
+            cancel: cancel_tx,
+            #[cfg(feature = "offline")]
+            online_grant: online_grant_tx,
+        });
+        Some(SupportTaskRun {
+            generation,
+            cancel: cancel_rx,
+            #[cfg(feature = "offline")]
+            online_grant: online_grant_rx,
+        })
+    }
+
     fn stop_support_tasks(&self) {
         debug!("Stopping support background tasks");
-        let cancel = {
+        let channels = {
             let mut guard = self
                 .inner
-                .support_tasks_cancel
+                .support_task_channels
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.inner
@@ -2444,8 +2502,8 @@ impl LicenseSeat {
                 .fetch_add(1, Ordering::SeqCst);
             guard.take()
         };
-        if let Some(cancel) = cancel {
-            let _ = cancel.send(());
+        if let Some(channels) = channels {
+            let _ = channels.cancel.send(());
         }
     }
 
@@ -2598,13 +2656,20 @@ impl LicenseSeat {
     /// network had nothing to restore from. It is one attempt: a failure is
     /// retried at the next interval or the next start, like any overdue
     /// refresh.
+    ///
+    /// A recovery after an offline start follows the same schedule. Reuse
+    /// the saved file's age so a short session can refresh an overdue file.
+    /// The running loop can bring a deadline forward, never postpone it.
+    ///
+    /// Only a license the API currently grants is fetched for ahead of the
+    /// interval. A cached record, a signed file, a denial and a lapsed grant
+    /// all wait.
     #[cfg(feature = "offline")]
     fn initial_refresh_delay(&self, interval: Duration, start: RefreshStart) -> Duration {
+        let state = self.state_snapshot();
         if interval.is_zero()
-            || !matches!(
-                self.state_snapshot().trusted_source,
-                Some(TrustedLicenseSource::OnlineResponse)
-            )
+            || state.trusted_source != Some(TrustedLicenseSource::OnlineResponse)
+            || !state.status.is_active()
         {
             return interval;
         }
@@ -2632,7 +2697,7 @@ impl LicenseSeat {
             .filter(|_| self.inner.config.enable_legacy_offline_tokens)
         {
             (token.token.iat, token.token.exp)
-        } else if start == RefreshStart::Restore {
+        } else if matches!(start, RefreshStart::Restore | RefreshStart::Recovery) {
             // Nothing is saved and no initial sync is on its way: a restore
             // never starts one.
             return Duration::ZERO;
@@ -2652,6 +2717,67 @@ impl LicenseSeat {
         refresh_after.saturating_sub(Duration::from_secs(now.saturating_sub(issued) as u64))
     }
 
+    /// Record that the license has regained an online grant, and wake the
+    /// refresh loop if one is running. With none running, the record waits
+    /// for the next one to start.
+    #[cfg(feature = "offline")]
+    fn announce_regained_online_grant(&self) {
+        let channels = self
+            .inner
+            .support_task_channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
+            .online_grant_regained
+            .store(true, Ordering::SeqCst);
+        if let Some(channels) = channels.as_ref() {
+            // No loop listens when periodic refresh is off, and nothing is
+            // fetched then.
+            let _ = channels.online_grant.send(());
+        }
+    }
+
+    /// Take the regained online grant for the refresh loop of `generation`.
+    ///
+    /// However many validations, restores and recovery checks found the API
+    /// again, one loop takes what they found, once. Support tasks start and
+    /// stop under the lock held here, so a loop that was stopped or replaced
+    /// cannot take it from the one that is running.
+    #[cfg(feature = "offline")]
+    fn claim_regained_online_grant(&self, generation: u64) -> bool {
+        let _channels = self
+            .inner
+            .support_task_channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.support_tasks_should_continue(generation)
+            && self
+                .inner
+                .online_grant_regained
+                .swap(false, Ordering::SeqCst)
+    }
+
+    /// How soon the refresh loop of `generation` should refresh because the
+    /// license has regained its online grant. `None` when it has not, or when
+    /// that is not for this loop to act on.
+    #[cfg(feature = "offline")]
+    fn regained_grant_refresh_delay(
+        &self,
+        interval: Duration,
+        generation: u64,
+        start: RefreshStart,
+    ) -> Option<Duration> {
+        if !self.claim_regained_online_grant(generation) {
+            return None;
+        }
+        if start == RefreshStart::Activation {
+            // The activation's own sync fetches for it and retries on its own
+            // schedule. A checkout from here could only repeat one of those.
+            return None;
+        }
+        Some(self.initial_refresh_delay(interval, RefreshStart::Recovery))
+    }
+
     /// Offline asset refresh loop.
     #[cfg(feature = "offline")]
     async fn offline_refresh_loop(
@@ -2660,19 +2786,50 @@ impl LicenseSeat {
         generation: u64,
         start: RefreshStart,
         mut cancel: watch::Receiver<()>,
+        mut online_grant: watch::Receiver<()>,
     ) {
         debug!("Offline refresh loop started with interval {:?}", interval);
         let mut delay = weak.upgrade().map_or(interval, |inner| {
-            Self { inner }.initial_refresh_delay(interval, start)
+            let sdk = Self { inner };
+            let delay = sdk.initial_refresh_delay(interval, start);
+            // A grant regained before these tasks were running had no loop to
+            // wake.
+            sdk.regained_grant_refresh_delay(interval, generation, start)
+                .map_or(delay, |due| delay.min(due))
         });
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => { delay = interval; }
-                changed = cancel.changed() => {
-                    let _ = changed;
-                    break;
+            let wait = tokio::time::sleep(delay);
+            tokio::pin!(wait);
+            let stopped = loop {
+                tokio::select! {
+                    biased;
+                    changed = cancel.changed() => {
+                        let _ = changed;
+                        break true;
+                    }
+                    regained = online_grant.changed() => {
+                        // The sender goes with the tasks it belongs to.
+                        if regained.is_err() {
+                            break true;
+                        }
+                        let Some(inner) = weak.upgrade() else {
+                            break true;
+                        };
+                        let due = Self { inner }
+                            .regained_grant_refresh_delay(interval, generation, start)
+                            .and_then(|due| tokio::time::Instant::now().checked_add(due));
+                        // The refresh is brought forward, never put back.
+                        if let Some(due) = due.filter(|due| *due < wait.deadline()) {
+                            wait.as_mut().reset(due);
+                        }
+                    }
+                    _ = &mut wait => break false,
                 }
+            };
+            if stopped {
+                break;
             }
+            delay = interval;
 
             let Some(inner) = weak.upgrade() else {
                 break;
@@ -4072,6 +4229,43 @@ impl LicenseSeat {
         self.runtime_license_state().map(|state| state.license)
     }
 
+    /// Install the state an accepted online validation or heartbeat leaves
+    /// the license in.
+    ///
+    /// When the license was not on an online grant before, this is where it
+    /// regains one: a start without a network could not restore it, or
+    /// restored it from a signed file, and the API has now accepted it. The
+    /// refresh loop is told, so it can fetch an offline artifact that was
+    /// never saved instead of leaving that to the interval it is waiting out.
+    /// An activation does not come through here. Its own sync fetches for it.
+    fn set_online_grant(&self, license: License) {
+        #[cfg(feature = "offline")]
+        let regained = !self.holds_online_grant();
+        self.set_runtime_license_state(license, TrustedLicenseSource::OnlineResponse);
+        #[cfg(feature = "offline")]
+        if regained {
+            self.announce_regained_online_grant();
+        }
+    }
+
+    /// Whether the license is on a grant the API gave it, as last recorded.
+    #[cfg(feature = "offline")]
+    fn holds_online_grant(&self) -> bool {
+        self.inner
+            .runtime_license_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|state| {
+                state.source == TrustedLicenseSource::OnlineResponse
+                    && state
+                        .license
+                        .validation
+                        .as_ref()
+                        .is_some_and(|validation| validation.valid)
+            })
+    }
+
     fn set_runtime_license_state(&self, license: License, source: TrustedLicenseSource) {
         self.set_runtime_license_state_until(license, source, None);
     }
@@ -4119,6 +4313,11 @@ impl LicenseSeat {
     }
 
     fn clear_runtime_license_state(&self) {
+        // Nothing the license regained outlives the license.
+        #[cfg(feature = "offline")]
+        self.inner
+            .online_grant_regained
+            .store(false, Ordering::SeqCst);
         *self
             .inner
             .runtime_license_state
@@ -6297,18 +6496,25 @@ mod runtime_state_tests {
 #[cfg(all(test, feature = "offline"))]
 mod activation_sync_tests {
     use super::runtime_state_tests::license_with_entitlements;
-    use super::{Config, EventKind, LicenseSeat, RefreshStart, TrustedLicenseSource};
+    use super::{Config, Event, EventKind, LicenseSeat, RefreshStart, TrustedLicenseSource};
     use crate::models::{License, MachineFile, OfflineTokenResponse};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
+    use tokio::sync::broadcast::{self, error::TryRecvError};
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const INTERVAL: Duration = Duration::from_secs(72 * 3600);
     const HOUR: Duration = Duration::from_secs(3600);
-    const EVERY_START: [RefreshStart; 3] = [
+    const SECOND: Duration = Duration::from_secs(1);
+    const EVERY_START: [RefreshStart; 4] = [
         RefreshStart::Activation,
         RefreshStart::Restore,
         RefreshStart::Other,
+        RefreshStart::Recovery,
     ];
 
     /// An SDK with a cached license and nothing else saved. It never reaches
@@ -6326,6 +6532,8 @@ mod activation_sync_tests {
         config.network_recheck_interval = Duration::ZERO;
         config.offline_token_refresh_interval = INTERVAL;
         config.enable_legacy_offline_tokens = legacy_tokens;
+        config.request_timeout = SECOND;
+        config.max_retries = 0;
         let mut license = license_with_entitlements(&[]);
         license.device_id = "device-123".into();
         let sdk = LicenseSeat::try_new(config).unwrap();
@@ -6485,6 +6693,467 @@ mod activation_sync_tests {
                 assert_eq!(otherwise, INTERVAL);
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // A license that regains its online grant while the loop is waiting.
+    //
+    // These tests run the refresh loop on their own runtime with the clock
+    // paused. 72 hours pass at once, and "no checkout was sent" is exact
+    // instead of the end of a wait.
+    // ------------------------------------------------------------------
+
+    /// Run the refresh loop of a new generation of support tasks, registered
+    /// the way `start_support_tasks` registers it.
+    fn run_refresh_loop(sdk: &LicenseSeat, start: RefreshStart) -> JoinHandle<()> {
+        let run = sdk
+            .begin_support_tasks()
+            .expect("support tasks are already running");
+        tokio::spawn(LicenseSeat::offline_refresh_loop(
+            Arc::downgrade(&sdk.inner),
+            INTERVAL,
+            run.generation,
+            start,
+            run.cancel,
+            run.online_grant,
+        ))
+    }
+
+    /// Let `time` pass on the paused clock. Every task that can run has run
+    /// before the clock moves.
+    async fn pass(time: Duration) {
+        tokio::time::sleep(time).await;
+    }
+
+    /// Checkouts started since the last call. A checkout announces itself
+    /// before it reaches the network, and nothing listens at the address
+    /// these tests use, so each one fails.
+    fn checkouts(events: &mut broadcast::Receiver<Event>) -> usize {
+        let mut count = 0;
+        loop {
+            match events.try_recv() {
+                Ok(event) if event.kind == EventKind::MachineFileFetching => count += 1,
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return count,
+                Err(error) => panic!("event stream broke: {error}"),
+            }
+        }
+    }
+
+    /// The same license as the API returns it when it says no.
+    fn denied(license: &License) -> License {
+        let mut denied = license.clone();
+        let validation = denied.validation.as_mut().unwrap();
+        validation.valid = false;
+        validation.code = Some("license_suspended".into());
+        validation.license.status = "suspended".into();
+        denied.trusted_license = None;
+        denied
+    }
+
+    /// A recovered grant uses the same schedule as an online restart, but
+    /// cached records and denials still provide no basis to fetch a file.
+    #[test]
+    fn a_recovery_fetches_only_for_an_online_grant_when_due() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        let recovery = || sdk.initial_refresh_delay(INTERVAL, RefreshStart::Recovery);
+
+        // Not validated by this process, restored from a signed file, denied.
+        assert_eq!(recovery(), INTERVAL);
+        for source in [
+            TrustedLicenseSource::SignedOfflineArtifact,
+            TrustedLicenseSource::FailClosedDenial,
+        ] {
+            sdk.set_runtime_license_state(license.clone(), source);
+            assert_eq!(recovery(), INTERVAL, "{source:?} is not an online grant");
+        }
+        // An answer from the API that denies the license is not a grant, for
+        // a recovery or for anything else that starts the loop.
+        sdk.set_runtime_license_state(denied(&license), TrustedLicenseSource::OnlineResponse);
+        for start in EVERY_START {
+            assert_eq!(sdk.initial_refresh_delay(INTERVAL, start), INTERVAL);
+        }
+
+        sdk.set_runtime_license_state(license, TrustedLicenseSource::OnlineResponse);
+        assert_eq!(recovery(), Duration::ZERO);
+
+        let now = chrono::Utc::now();
+        let fresh = machine_file_issued(now, chrono::Duration::days(30));
+        sdk.inner.cache.set_machine_file(&fresh).unwrap();
+        assert!(recovery() > 23 * HOUR && recovery() <= 24 * HOUR);
+
+        for days_ago in [2, 700] {
+            let file = machine_file_issued(
+                now - chrono::Duration::days(days_ago),
+                chrono::Duration::days(30),
+            );
+            sdk.inner.cache.set_machine_file(&file).unwrap();
+            assert_eq!(recovery(), Duration::ZERO, "overdue by age or expiry");
+        }
+    }
+
+    /// The failure, at the loop. The start had no network and nothing saved,
+    /// the tasks it left running chose to wait 72 hours, and the API accepted
+    /// the license later in the same run.
+    #[tokio::test(start_paused = true)]
+    async fn a_regained_online_grant_fetches_a_missing_artifact_at_once_and_once() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        let mut events = sdk.subscribe();
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+
+        // Hours without a network. Nothing is trusted and nothing is sent.
+        pass(10 * HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+
+        // A restore, a validation or the recovery check is accepted.
+        sdk.set_online_grant(license.clone());
+        pass(SECOND).await;
+        assert_eq!(checkouts(&mut events), 1);
+
+        // That checkout failed. Being accepted again regains nothing, and the
+        // next attempt is the ordinary one, an interval later.
+        for _ in 0..3 {
+            sdk.set_online_grant(license.clone());
+        }
+        pass(INTERVAL - HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+        pass(2 * HOUR).await;
+        assert_eq!(checkouts(&mut events), 1);
+
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+    }
+
+    /// An app can stay without a network for longer than the interval. The
+    /// ordinary refresh that fails in that time does not use up the recovery:
+    /// the file is fetched when the API accepts the license at last.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_failed_offline_does_not_use_up_the_recovery() {
+        let storage = tempfile::tempdir().unwrap();
+        let (first_run, license) = sdk_with_cached_license(&storage, false);
+        // A restart, which finds the cached license. The loop's ordinary
+        // refresh asks for that license, as it always has.
+        let sdk = LicenseSeat::try_new(first_run.config().clone()).unwrap();
+        drop(first_run);
+        let mut events = sdk.subscribe();
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+
+        pass(INTERVAL + HOUR).await;
+        assert_eq!(checkouts(&mut events), 1);
+
+        pass(10 * HOUR).await;
+        sdk.set_online_grant(license);
+        pass(SECOND).await;
+        assert_eq!(checkouts(&mut events), 1);
+
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regained_online_grant_refreshes_an_overdue_file_without_postponing_a_timer() {
+        for age in [0, 48] {
+            let storage = tempfile::tempdir().unwrap();
+            let (sdk, license) = sdk_with_cached_license(&storage, false);
+            let file = machine_file_issued(
+                chrono::Utc::now() - chrono::Duration::hours(age),
+                chrono::Duration::days(30),
+            );
+            sdk.inner.cache.set_machine_file(&file).unwrap();
+            sdk.set_runtime_license_state(
+                license.clone(),
+                TrustedLicenseSource::SignedOfflineArtifact,
+            );
+            let mut events = sdk.subscribe();
+            let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+
+            pass(70 * HOUR).await;
+            assert_eq!(checkouts(&mut events), 0);
+            sdk.set_online_grant(license);
+            pass(SECOND).await;
+            assert_eq!(checkouts(&mut events), usize::from(age == 48));
+            pass(2 * HOUR).await;
+            assert_eq!(checkouts(&mut events), usize::from(age == 0));
+
+            sdk.stop_background_tasks();
+            refresh.await.unwrap();
+        }
+    }
+
+    /// A saved legacy token is what the app restores from only when the host
+    /// enabled legacy tokens. Otherwise the machine file is still missing.
+    #[tokio::test(start_paused = true)]
+    async fn a_regained_online_grant_counts_a_legacy_token_only_when_enabled() {
+        let now = chrono::Utc::now().timestamp();
+        let token: OfflineTokenResponse = serde_json::from_value(serde_json::json!({
+            "object": "offline_token",
+            "token": {
+                "schema_version": 1, "license_key": "KEY", "product_slug": "test-product",
+                "plan_key": "pro", "mode": "hardware_locked", "fingerprint": "device-123",
+                "iat": now, "exp": now + 30 * 86_400, "nbf": now, "kid": "key-1",
+                "entitlements": []
+            },
+            "signature": { "algorithm": "Ed25519", "key_id": "key-1", "value": "AA==" },
+            "canonical": "{}"
+        }))
+        .unwrap();
+
+        for legacy_tokens in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let (sdk, license) = sdk_with_cached_license(&storage, legacy_tokens);
+            sdk.inner.cache.set_offline_token(&token).unwrap();
+            let mut events = sdk.subscribe();
+            let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+
+            pass(HOUR).await;
+            sdk.set_online_grant(license);
+            pass(SECOND).await;
+            assert_eq!(checkouts(&mut events), usize::from(!legacy_tokens));
+
+            sdk.stop_background_tasks();
+            refresh.await.unwrap();
+        }
+    }
+
+    /// A grant can be gone again by the time the loop looks. A denied license
+    /// is not fetched for, and being granted again later is a new recovery.
+    #[tokio::test(start_paused = true)]
+    async fn a_grant_denied_before_the_loop_looks_is_not_fetched_for() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        let mut events = sdk.subscribe();
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+        pass(HOUR).await;
+
+        sdk.set_online_grant(license.clone());
+        sdk.set_runtime_license_state(denied(&license), TrustedLicenseSource::FailClosedDenial);
+        pass(HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+
+        sdk.set_online_grant(license);
+        pass(SECOND).await;
+        assert_eq!(checkouts(&mut events), 1);
+
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+    }
+
+    /// The initial sync of a new activation fetches for it and retries on its
+    /// own schedule. Its loop never adds a checkout of its own, even when the
+    /// license leaves its online grant and regains it with nothing saved yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_regained_online_grant_is_left_to_the_sync_of_a_new_activation() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        sdk.set_runtime_license_state(license.clone(), TrustedLicenseSource::OnlineResponse);
+        let mut events = sdk.subscribe();
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Activation);
+        pass(HOUR).await;
+
+        sdk.set_runtime_license_state(license.clone(), TrustedLicenseSource::SignedOfflineArtifact);
+        sdk.set_online_grant(license);
+        pass(INTERVAL - 2 * HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+        assert!(!sdk.inner.online_grant_regained.load(Ordering::SeqCst));
+        // The loop is still there: its ordinary refresh comes at the interval.
+        pass(2 * HOUR).await;
+        assert_eq!(checkouts(&mut events), 1);
+
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+    }
+
+    /// A validation can be accepted a moment before another call's network
+    /// failure starts the support tasks, so no loop was there to be woken.
+    /// The loop that starts next fetches. Tasks the host starts again later
+    /// do not: by then nothing has been regained.
+    #[tokio::test(start_paused = true)]
+    async fn a_grant_regained_while_no_tasks_run_waits_for_the_next_loop() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        let mut events = sdk.subscribe();
+
+        sdk.set_online_grant(license.clone());
+        pass(HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+        pass(SECOND).await;
+        assert_eq!(checkouts(&mut events), 1);
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+        pass(INTERVAL - HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+
+        // A restore the API accepts starts the loop itself. What its
+        // validation regained and the restore are one fetch, not two.
+        sdk.set_runtime_license_state(license.clone(), TrustedLicenseSource::SignedOfflineArtifact);
+        sdk.set_online_grant(license);
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Restore);
+        pass(INTERVAL - HOUR).await;
+        assert_eq!(checkouts(&mut events), 1);
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+    }
+
+    /// However many times the license is found on its grant again before the
+    /// loop runs, and from however many threads, the loop fetches once.
+    #[tokio::test(start_paused = true)]
+    async fn however_often_a_grant_is_regained_it_is_fetched_for_once() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        let mut events = sdk.subscribe();
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+        pass(HOUR).await;
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        // As a validation commits it.
+                        let _commit = sdk.lock_state_for_commit();
+                        sdk.set_runtime_license_state(
+                            license.clone(),
+                            TrustedLicenseSource::SignedOfflineArtifact,
+                        );
+                        sdk.set_online_grant(license.clone());
+                    }
+                });
+            }
+        });
+        pass(SECOND).await;
+        assert_eq!(checkouts(&mut events), 1);
+        pass(INTERVAL - HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+
+        sdk.stop_background_tasks();
+        refresh.await.unwrap();
+    }
+
+    /// Tasks that were stopped, or replaced by newer ones, never fetch for a
+    /// regained grant, and cannot take it from the tasks that are running.
+    #[tokio::test(start_paused = true)]
+    async fn stopped_and_replaced_loops_do_not_fetch_for_a_regained_grant() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, license) = sdk_with_cached_license(&storage, false);
+        let mut events = sdk.subscribe();
+
+        // Stopped while it waits: the loop ends.
+        let stopped = run_refresh_loop(&sdk, RefreshStart::Other);
+        pass(HOUR).await;
+        sdk.stop_background_tasks();
+        tokio::time::timeout(SECOND, stopped)
+            .await
+            .expect("a stopped loop kept waiting")
+            .unwrap();
+        let stopped_generation = sdk.inner.support_tasks_generation.load(Ordering::SeqCst) - 1;
+
+        // A loop of that stopped generation that has not seen its stop. The
+        // test keeps its channels open, so nothing but its generation can
+        // tell it that it has been replaced.
+        let (_stale_cancel, cancel) = watch::channel(());
+        let (stale_wake, online_grant) = watch::channel(());
+        let stale = tokio::spawn(LicenseSeat::offline_refresh_loop(
+            Arc::downgrade(&sdk.inner),
+            INTERVAL,
+            stopped_generation,
+            RefreshStart::Other,
+            cancel,
+            online_grant,
+        ));
+        let current = run_refresh_loop(&sdk, RefreshStart::Other);
+        let current_generation = sdk.inner.support_tasks_generation.load(Ordering::SeqCst);
+        pass(HOUR).await;
+
+        // The grant is regained and both loops are woken, the stale one first.
+        sdk.set_online_grant(license);
+        stale_wake.send(()).unwrap();
+        assert!(!sdk.claim_regained_online_grant(stopped_generation));
+        assert!(sdk.inner.online_grant_regained.load(Ordering::SeqCst));
+        pass(SECOND).await;
+        assert_eq!(checkouts(&mut events), 1, "the running loop fetches, once");
+        assert!(!sdk.claim_regained_online_grant(current_generation));
+
+        // At its interval the stale loop finds it was replaced, and ends
+        // without a request. The running loop makes its ordinary refresh.
+        pass(INTERVAL + HOUR).await;
+        assert_eq!(checkouts(&mut events), 1);
+        assert!(stale.is_finished());
+        assert!(!current.is_finished());
+
+        // Stopped with a regained grant still unseen: no checkout follows.
+        sdk.set_runtime_license_state(
+            sdk.current_license().unwrap(),
+            TrustedLicenseSource::SignedOfflineArtifact,
+        );
+        sdk.set_online_grant(sdk.current_license().unwrap());
+        sdk.stop_background_tasks();
+        current.await.unwrap();
+        pass(HOUR).await;
+        assert_eq!(checkouts(&mut events), 0);
+    }
+
+    /// A loop that is waiting does not keep a dropped SDK's thread alive.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_sdk_ends_a_loop_that_is_waiting() {
+        let storage = tempfile::tempdir().unwrap();
+        let (sdk, _license) = sdk_with_cached_license(&storage, false);
+        let refresh = run_refresh_loop(&sdk, RefreshStart::Other);
+        pass(HOUR).await;
+        drop(sdk);
+        tokio::time::timeout(SECOND, refresh)
+            .await
+            .expect("the loop outlived the SDK")
+            .unwrap();
+    }
+
+    /// What one license regained is never fetched for under another, or
+    /// after a reset.
+    #[tokio::test]
+    async fn nothing_regained_outlives_the_license() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let (unreachable, license) = sdk_with_cached_license(&storage, false);
+        let mut config = unreachable.config().clone();
+        drop(unreachable);
+        config.api_base_url = server.uri();
+        config.offline_token_refresh_interval = Duration::ZERO;
+        Mock::given(method("POST"))
+            .and(path("/products/test-product/licenses/activate"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "object": "activation", "id": "act_2", "device_id": "device-123",
+                "license_key": "OTHER", "activated_at": chrono::Utc::now(),
+                "license": {
+                    "object": "license", "key": "OTHER", "status": "active",
+                    "mode": "hardware_locked", "plan_key": "pro", "active_seats": 1,
+                    "active_entitlements": [],
+                    "product": { "slug": "test-product", "name": "Test" }
+                }
+            })))
+            .mount(&server)
+            .await;
+        let sdk = LicenseSeat::try_new(config).unwrap();
+        let regained = || sdk.inner.online_grant_regained.load(Ordering::SeqCst);
+
+        sdk.set_online_grant(license.clone());
+        assert!(regained());
+        sdk.activate("OTHER").await.unwrap();
+        assert!(!regained(), "a new activation fetches through its own sync");
+
+        sdk.set_runtime_license_state(
+            sdk.current_license().unwrap(),
+            TrustedLicenseSource::SignedOfflineArtifact,
+        );
+        sdk.set_online_grant(sdk.current_license().unwrap());
+        assert!(regained());
+        sdk.try_reset().unwrap();
+        assert!(!regained());
     }
 
     /// Control for the fetch after a restore: a restart that already holds a

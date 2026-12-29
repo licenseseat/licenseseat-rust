@@ -10,6 +10,9 @@
   online restore now requests one immediately in the background. Previously,
   apps that closed before the first timer fired could miss the download on
   every launch. The default interval is 72 hours.
+- If startup is offline, a successful online restore, validation or heartbeat
+  on the same client now wakes the refresh worker. A missing or overdue file
+  is fetched without restarting the app. A fresh file stays on its schedule.
 - A new activation now avoids requesting the file twice when the first
   download completes before the refresh worker starts and the local clock
   makes that file look overdue.
